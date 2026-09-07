@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.12, SQLAlchemy/SQLite/Alembic, Pydantic, httpx, existing ParseCacheService/FormatRouter, pytest, Ruff.
 
-**Spec** Local design notes (private).
+**Spec:** user-approved design input (not stored in this repository)
 
 ## Global Constraints
 
