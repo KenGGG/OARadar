@@ -23,6 +23,44 @@ def test_desktop_download_releases_profile_and_uses_watchdog(monkeypatch):
     assert events == ['watchdog']
 
 
+def test_failed_browser_start_is_cleaned_and_next_start_is_fresh():
+    import pytest
+    from oa_knowledge.desktop_collection import open_batch_browser
+    events=[]
+    class Browser:
+        def __init__(self,settings,headed=False):
+            self.number=len(events)
+            events.append('created')
+        def __enter__(self):
+            if self.number==0:raise RuntimeError('synthetic launch failure')
+            events.append('ready')
+        def __exit__(self,*args):
+            events.append('closed')
+            raise OSError('synthetic cleanup failure')
+    with pytest.raises(RuntimeError,match='synthetic launch failure'):
+        open_batch_browser(Browser,object())
+    assert events==['created','closed']
+    assert open_batch_browser(Browser,object()).number==2
+    assert events==['created','closed','created','ready']
+
+
+def test_browser_profile_is_closed_even_when_session_save_fails(monkeypatch):
+    import pytest
+    from oa_knowledge.desktop_collection import close_batch_browser
+    from oa_knowledge.collector.browser import LoginState
+    events = []
+    browser = SimpleNamespace(page=SimpleNamespace(is_closed=lambda: False),
+        context=object(), login_state=lambda: LoginState.AUTHENTICATED,
+        __exit__=lambda *args: events.append('closed'))
+    def fail(*args):
+        events.append('save')
+        raise OSError('synthetic storage unavailable')
+    monkeypatch.setattr('oa_knowledge.collector.session_cache.save_session', fail)
+    with pytest.raises(OSError):
+        close_batch_browser(browser, object(), None, None, None)
+    assert events == ['save', 'closed']
+
+
 def test_reservation_requires_live_recent_desktop(config_file, monkeypatch):
     import oa_knowledge.desktop_collection as module
     settings = load_settings(config_file)

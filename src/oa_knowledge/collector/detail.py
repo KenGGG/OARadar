@@ -401,7 +401,10 @@ class CollaborationDetailAdapter:
             if digest in seen_hashes:
                 continue
             seen_hashes.add(digest)
-            text = re.sub(r"<[^>]+>", " ", snapshot.html)
+            # Do not let an empty, script-heavy content frame outrank readable body text.
+            visible_html = re.sub(r"<(script|style)\b[^>]*>.*?</\1\s*>|<!--.*?-->",
+                                  " ", snapshot.html, flags=re.I | re.S)
+            text = re.sub(r"<[^>]+>", " ", visible_html)
             text = re.sub(r"\s+", " ", text).strip()
             if len(text) < 2:
                 continue

@@ -8,7 +8,7 @@ def test_v2_overview_component_has_its_required_styles() -> None:
     source = (root / "webui/src/views/SimpleOverviewView.tsx").read_text(encoding="utf-8")
     styles = (root / "webui/src/styles.css").read_text(encoding="utf-8")
 
-    for class_name in ("simple-overview", "simple-banner", "simple-card-grid", "simple-card", "simple-metrics"):
+    for class_name in ("simple-overview", "core-flow", "simple-card-grid", "simple-card", "simple-metrics"):
         assert class_name in source
         assert f".{class_name}" in styles
 
@@ -49,7 +49,8 @@ def test_done_list_hides_internal_item_id_from_the_title_cell_and_uses_compact_s
     source = (root / "webui/src/views/SimpleDoneView.tsx").read_text(encoding="utf-8")
     styles = (root / "webui/src/styles.css").read_text(encoding="utf-8")
 
-    assert '<td className="title-cell"><strong>{row.title}</strong></td>' in source
+    assert 'className="row-open"' in source
+    assert '<strong>{row.title}</strong>' in source
     assert "done-table-wrap" in source
     assert ".done-table-wrap td" in styles
 

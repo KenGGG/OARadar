@@ -1071,6 +1071,7 @@ def markdown_outputs_list(
 # ---------------------------------------------------------------------------
 
 SETTINGS_SECTIONS = {
+    "pending_proxy": {"enabled", "base_url", "api_key_env", "model", "timeout_seconds", "max_tokens", "context_window"},
     "llm": {"enabled", "active_provider", "ollama_base_url", "ollama_model",
             "timeout_seconds", "max_tokens", "temperature", "max_retries", "max_concurrency"},
     "feishu": {"enabled", "message_type", "max_items_per_section", "redact_confidential", "retry_attempts",
@@ -1090,6 +1091,8 @@ def settings_view(settings: Settings) -> dict:
             "llm_enabled": settings.llm.enabled,
         },
         "summary_model": provider["local_llm"],
+        "pending_proxy": {**settings.pending_proxy.model_dump(),
+                          "api_key_configured": bool(settings.pending_proxy.resolved_key())},
         "feishu": provider["feishu"],
         "data_cleanup": {name: getattr(settings.pending_cleanup, name) for name in sorted(SETTINGS_SECTIONS["pending_cleanup"])},
         "done_archive": {

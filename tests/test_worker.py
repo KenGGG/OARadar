@@ -21,6 +21,57 @@ from oa_knowledge.notifications.models import DeliveryResult
 from oa_knowledge.archive_migration_campaign import ensure_verified_archive_migration
 
 
+def test_live_desktop_sync_has_priority_over_audit_and_realtime(config_file,monkeypatch):
+    settings=load_settings(config_file)
+    upgrade_database(settings.database_path)
+    worker=OperationWorker(settings,config_path=config_file)
+    try:
+        with Session(worker.engine) as db:
+            db.add(OperationJob(job_key='synthetic-daily-priority',idempotency_key='synthetic-daily-priority',
+                job_type='done_inventory',status='queued',parameters_json='{}',lease_owner='worker-desktop',
+                lease_expires_at=datetime.now(timezone.utc)+timedelta(minutes=10)))
+            db.commit()
+        claim=MagicMock(return_value=None)
+        monkeypatch.setattr(worker,'_claim_next',claim)
+        pipeline_claim=MagicMock(return_value=None)
+        monkeypatch.setattr(worker.production_queue,'claim',pipeline_claim)
+        assert worker.run_once() is False
+        claim.assert_not_called()
+        pipeline_claim.assert_not_called()
+        with Session(worker.engine) as db:
+            row=db.scalar(select(OperationJob).where(OperationJob.job_key=='synthetic-daily-priority'))
+            row.lease_expires_at=datetime.now(timezone.utc)-timedelta(seconds=1)
+            db.commit()
+        worker.run_once()
+        claim.assert_called_once()
+        pipeline_claim.assert_called_once()
+    finally:
+        worker.close()
+
+
+def test_pipeline_heartbeat_renews_only_its_own_browser_lease(config_file):
+    from oa_knowledge.resources import ResourceCoordinator
+    from oa_knowledge.db.models import ResourceLease
+    settings=load_settings(config_file)
+    upgrade_database(settings.database_path)
+    worker=OperationWorker(settings,config_path=config_file)
+    try:
+        coordinator=ResourceCoordinator(worker.engine)
+        identity=coordinator.acquire('oa_browser',f'{worker.owner}:done:42',ttl_seconds=2,uses_local_gpu=False)
+        with Session(worker.engine) as db:before=db.get(ResourceLease,identity).expires_at
+        worker._heartbeat_pipeline_browser(43)
+        with Session(worker.engine) as db:assert db.get(ResourceLease,identity).expires_at==before
+        worker._heartbeat_pipeline_browser(42)
+        with Session(worker.engine) as db:assert db.get(ResourceLease,identity).expires_at>before+timedelta(minutes=9)
+        coordinator.release(identity,f'{worker.owner}:done:42')
+        identity=coordinator.acquire('local_gpu',f'{worker.owner}:done:42',ttl_seconds=2,uses_local_gpu=True)
+        with Session(worker.engine) as db:before=db.get(ResourceLease,identity).expires_at
+        worker._heartbeat_pipeline_browser(42)
+        with Session(worker.engine) as db:assert db.get(ResourceLease,identity).expires_at==before
+    finally:
+        worker.close()
+
+
 def _record_full_manifest_sync(session: Session, count: int) -> None:
     now = datetime.now(timezone.utc)
     session.add(OAManifestSync(
@@ -1864,6 +1915,8 @@ def test_pipeline_done_capture_and_archive_archives_and_enqueues(config_file: Pa
         ))
         assert markdown_task is not None
         assert markdown_task.stage == "attachment_inventory"
+        assert markdown_task.status == "local_queued"
+        assert json.loads(markdown_task.payload_json)["local_delivery"] is True
         assert markdown_task.idempotency_key.startswith("markdown:done:abc:")
 
 
@@ -2139,3 +2192,34 @@ def test_failed_pending_parse_does_not_block_basic_summary(config_file) -> None:
         row = session.get(PipelineTask, task_id)
         assert row.status == "queued"
         assert row.stage == "pending_summary"
+
+
+
+def test_word_scan_review_is_durable_and_not_counted_as_converted(config_file):
+    from oa_knowledge.db.models import ReviewEntry
+    settings = load_settings(config_file)
+    upgrade_database(settings.database_path)
+    engine = create_db_engine(settings.database_path)
+    with Session(engine) as db:
+        item = OAItem(oa_item_key='done:synthetic-review', title='Synthetic', source_channel='done')
+        db.add(item); db.flush()
+        source = ArchivedFile(oa_item_id=item.id, original_name='synthetic.docx', attachment_key='synthetic',
+            file_role='direct_attachment', source_container_key='synthetic', depth=1,
+            local_relpath='originals/synthetic.docx', download_status='verified')
+        db.add(source); db.flush()
+        job = ParseJob(file_id=source.id, engine='libreoffice', engine_version='test', config_hash='', status='queued')
+        db.add(job); db.commit(); identity = job.id
+    worker = OperationWorker(settings, config_path=config_file)
+    try:
+        for _ in range(2):
+            assert worker._handle_nonfatal_parse_error(identity, RuntimeError('word_scan_layout_requires_review'))
+        assert not worker._handle_nonfatal_parse_error(identity, RuntimeError('temporary service failure'))
+    finally:
+        worker.close()
+    with Session(engine) as db:
+        job = db.get(ParseJob, identity)
+        assert job.status == 'skipped' and job.error_code == 'word_scan_layout_requires_review'
+        assert job.output_relpath is None
+        reviews = list(db.scalars(select(ReviewEntry)))
+        assert len(reviews) == 1 and reviews[0].status == 'pending'
+    engine.dispose()

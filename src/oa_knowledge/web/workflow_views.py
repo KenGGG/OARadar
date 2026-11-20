@@ -14,6 +14,7 @@ from oa_knowledge.done_archive import DONE_ARCHIVE_PREFIXES
 from oa_knowledge.source_roles import MARKDOWN_SOURCE_ROLES
 from oa_knowledge.storage_paths import resolve_data_path
 from oa_knowledge.web.delivery_facts import delivery_facts
+from oa_knowledge.web.markdown_paths import resolve_markdown_export_path
 
 DELIVERY_LABELS = {"complete": "完整交付", "partial": "部分交付", "failed": "交付失败", "pending": "待处理", "working": "处理中", "needs_review": "待复核", "excluded": "已排除"}
 LOCAL_STAGES = ("attachment_inventory", "parse", "source_publish", "classify", "index_publish")
@@ -45,22 +46,24 @@ def _item_detail(session, settings, item):
         (MarkdownExport.oa_item_id == item.id) | MarkdownExport.source_file_id.in_([s.id for s in sources]),
     ).order_by(MarkdownExport.id)))
     tasks = _tasks(session, item.oa_item_key)
-    local_active = any(t.stage in LOCAL_STAGES and t.status in {"queued", "running"} for t in tasks)
+    local_active = any(t.stage in LOCAL_STAGES and t.status in {"queued", "local_queued", "running"} for t in tasks)
     latest_local = next((t for t in tasks if t.stage in LOCAL_STAGES), None)
     blocked = latest_local if latest_local and latest_local.status == "failed" and not latest_local.recoverable else None
     manifest = session.scalar(select(OAManifestItem).where(OAManifestItem.oa_item_key == item.oa_item_key))
     archive_ready = manifest is not None and (manifest.processing_status == "downloaded" or manifest.processing_status == "no_attachment" and manifest.no_attachment_confirmed)
+    from oa_knowledge.web.recovery import recovery_hint
     return {
         "id": item.id, "title": item.title, "manifest_id": manifest.id if manifest else None,
         "source_relpath": item.archive_relpath, "source_type": item.source_type or "unknown",
         "internal_category": item.internal_category, "external_issuer": item.external_issuer,
         "internal_display_group": internal_display_group(item.internal_category, item.title) if item.source_type == "internal" else None,
         "delivery": facts, "delivery_status": DELIVERY_LABELS[facts["status"]],
+        "recovery": recovery_hint(manifest.processing_status if manifest else None, facts, active=local_active, blocked=bool(blocked)),
         "can_retry": archive_ready and not local_active and not blocked and facts["status"] not in {"excluded", "needs_review"},
         "retry_blocked_reason": "任务正在执行或排队" if local_active else "请先处理不可自动恢复的错误" if blocked else "请先完成原件校验" if not archive_ready else None,
         "tasks": [_task_view(t) for t in tasks[:20]],
         "files": [{"id": s.id, "name": s.original_name, "role": s.file_role,
-                   "status": s.download_status, "size_bytes": s.size_bytes, "sha256": s.sha256,
+                   "status": s.download_status, "markdown_status": facts["attachment_status"].get(s.id), "size_bytes": s.size_bytes, "sha256": s.sha256,
                    "verified_at": _iso(s.verified_at), "relpath": s.local_relpath,
                    "download_url": f"/api/done-archives/files/{s.id}/download" if s.download_status == "verified" and s.local_relpath else None}
                   for s in sources],
@@ -92,7 +95,11 @@ def done_archive_detail(settings, manifest_id):
                 raise LookupError("已办事项不存在")
             item = session.scalar(select(OAItem).where(OAItem.oa_item_key == manifest.oa_item_key, OAItem.source_channel == "done"))
             detail = _item_detail(session, settings, item) if item else {"files": [], "documents": [], "tasks": [_task_view(t) for t in _tasks(session, manifest.oa_item_key)], "id": None, "delivery": None}
+            from oa_knowledge.web.recovery import recovery_hint
+            recovery = detail.get('recovery') or recovery_hint(manifest.processing_status,
+                {'status': 'pending', 'unsupported': 0, 'reason': manifest.last_error})
             return {**detail, "manifest_id": manifest.id, "title": manifest.title,
+                    "recovery": recovery,
                     "archive_status": manifest.processing_status, "archive_error": manifest.last_error,
                     "failure_stage": manifest.failure_stage, "last_synced_at": _iso(manifest.last_synced_at),
                     "no_attachment_confirmed": manifest.no_attachment_confirmed,
@@ -118,7 +125,7 @@ def retry_markdown_item(settings, item_id):
             if decision and decision.classification_status in {"needs_review", "excluded"}:
                 raise ValueError("当前分类需要复核或已排除，不能直接重新发布")
             tasks = [t for t in _tasks(session, item.oa_item_key) if t.stage in LOCAL_STAGES]
-            active = next((t for t in tasks if t.status in {"queued", "running"}), None)
+            active = next((t for t in tasks if t.status in {"queued", "local_queued", "running"}), None)
             if active:
                 return {"task_id": active.id, "status": active.status, "enqueued": False}
             failed = tasks[0] if tasks and tasks[0].status == "failed" else None
@@ -147,7 +154,7 @@ def markdown_document_path(settings, export_id):
             if export is None or export.status != "success":
                 raise LookupError("Markdown 尚未成功生成")
             # Export ledger paths are relative to the configured workspace.
-            path = resolve_data_path(settings.workspace_root, export.markdown_relpath, allowed_prefixes=(settings.markdown_export.source_markdown_dir.as_posix(),))
+            path = resolve_markdown_export_path(settings, export.markdown_relpath)
             if path.suffix.lower() != ".md" or not path.is_file():
                 raise LookupError("Markdown 文件不存在")
             return path

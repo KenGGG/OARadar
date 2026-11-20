@@ -38,6 +38,15 @@ from oa_knowledge.parsers.router import (
 from oa_knowledge.pipeline import ParsePipeline
 
 
+def test_markitdown_preserves_utf8_html_after_long_ascii_header(tmp_path):
+    source = tmp_path / 'synthetic.htm'
+    source.write_text('<!doctype html><html><head><style>/*' + 'a' * 4500
+                      + '*/</style></head><body><table><tr><td>来文单位</td><td>合成机构</td>'
+                      '</tr></table></body></html>', encoding='utf-8')
+    result = parse_with_markitdown(source, tmp_path / 'parsed')
+    assert '| 来文单位 | 合成机构 |' in result.output_path.read_text(encoding='utf-8')
+
+
 def _make_synthetic_pdf(
     tmp_path: Path, name: str = "test.pdf", content: str = ""
 ) -> Path:
@@ -432,6 +441,23 @@ def _mineru_zip(entries: dict[str, str]) -> bytes:
         for name, content in entries.items():
             archive.writestr(name, content)
     return payload.getvalue()
+
+
+def test_mineru_retains_published_images_and_omits_unreferenced_model_crops(tmp_path):
+    payload = _mineru_zip({
+        "document.md": "![drawing](images/page_1_%69mage_2.jpg)",
+        "notes.md": "<img src='images/page_2_chart_1.jpg'>",
+        "middle_json.json": "{}",
+        "images/page_1_image_2.jpg": "synthetic drawing",
+        "images/page_2_chart_1.jpg": "synthetic chart",
+        "images/page_1_table_3.jpg": "unused raw crop",
+        "images/user-file.jpg": "unknown image format",
+    })
+    directory = tmp_path / "result"
+    _extract_mineru_zip(payload, directory)
+    assert sorted(p.name for p in (directory / "images").iterdir()) == [
+        "page_1_image_2.jpg", "page_2_chart_1.jpg", "user-file.jpg"]
+    assert (directory / "middle_json.json").is_file()
 
 
 def test_extract_mineru_zip_rejects_path_traversal(tmp_path: Path) -> None:

@@ -1,5 +1,6 @@
+import { api, postApi } from "../lib/api"
 import { useEffect, useState } from "react"
-import { api, postApi } from "../App"
+
 
 type Rule = { id: string; name: string; action: string; pattern: string; note?: string; enabled?: boolean; unconditional_pattern?: string }
 type Spec = { version: string; rules: Rule[]; custom_patterns: Record<string, string>; [key: string]: unknown }

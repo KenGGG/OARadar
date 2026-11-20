@@ -47,3 +47,8 @@ Tests and documentation use only synthetic or irreversibly redacted values. Rese
 ## Reporting a vulnerability
 
 Open a GitHub security advisory for a code vulnerability when repository security reporting is available. Do not include real OA content, credentials, endpoints, or internal identifiers in a public issue.
+
+
+## Explicit Pending proxy authorization
+
+General OA enrichment, source classification and parsing remain local-only. An operator can explicitly enable `pending_proxy` for Pending summary evidence. This narrow exception sends only the evidence assembled by `pending_summary` to the configured OpenAI-compatible `/v1/chat/completions` endpoint. It does not authorize other consumers. The bearer key is read from a local environment variable, never returned by the settings API. Requests disable environment proxies and redirects; errors omit response bodies and credentials. Disabling the proxy restores local Ollama / deterministic fallback behavior. The operator must trust the proxy and its upstream routing.

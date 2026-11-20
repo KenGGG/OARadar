@@ -530,8 +530,9 @@ class ProductionQueue:
                 expires = row.lease_expires_at
                 if expires and expires.tzinfo is None: expires = expires.replace(tzinfo=timezone.utc)
                 if (expires is None or expires <= now) or not owner_alive(row.lease_owner):
-                    row.status = "queued"; row.lease_owner = None; row.lease_expires_at = None
-                    session.add(PipelineEvent(task_id=row.id,event_type="recovered",stage=row.stage,status="queued")); recovered += 1
+                    row.status = 'local_queued' if json.loads(row.payload_json or '{}').get('local_delivery') else 'queued'
+                    row.lease_owner = None; row.lease_expires_at = None
+                    session.add(PipelineEvent(task_id=row.id,event_type="recovered",stage=row.stage,status=row.status)); recovered += 1
             session.commit()
         return recovered
 
@@ -591,19 +592,20 @@ class ProductionQueue:
     def retry_failed(self) -> int:
         """Retry only recoverable failures; review-gated tasks need a scoped action."""
         with Session(self.engine) as session:
-            result = session.execute(
-                update(PipelineTask).where(
-                    PipelineTask.status == "failed",
-                    PipelineTask.recoverable.is_(True),
-                    PipelineTask.idempotency_key != HISTORY_CONTROL_KEY,
-                ).values(
-                    status="queued", attempts=0, error_code=None, last_error=None,
-                    recoverable=True, next_retry_at=None, finished_at=None,
-                    lease_owner=None, lease_expires_at=None,
-                )
-            )
+            rows = list(session.scalars(select(PipelineTask).where(
+                PipelineTask.status == "failed",
+                PipelineTask.recoverable.is_(True),
+                PipelineTask.idempotency_key != HISTORY_CONTROL_KEY,
+            )))
+            for row in rows:
+                payload = json.loads(row.payload_json or '{}')
+                row.status = 'local_queued' if payload.get('local_delivery') else 'queued'
+                row.attempts = 0
+                row.error_code = row.last_error = row.next_retry_at = row.finished_at = None
+                row.recoverable = True
+                row.lease_owner = row.lease_expires_at = None
             session.commit()
-            return result.rowcount
+            return len(rows)
 
     @staticmethod
     def _owned(session: Session, task_id: int, owner: str) -> PipelineTask:

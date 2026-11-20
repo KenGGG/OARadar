@@ -75,6 +75,28 @@ def job(engine, identifier):
         return record
 
 
+@pytest.mark.parametrize('audit_status,allowed',[('queued',True),('running',False)])
+def test_daily_inventory_can_start_ahead_of_queued_but_not_running_audit(setup,audit_status,allowed):
+    settings,worker=setup
+    with Session(worker.engine) as db:
+        db.add(OperationJob(job_key='synthetic-audit',idempotency_key='synthetic-audit',job_type='online_audit',status=audit_status,parameters_json='{}'))
+        db.commit()
+    if allowed:
+        assert collection.start_collection(settings,'done_inventory')['status']=='queued'
+    else:
+        with pytest.raises(ValueError):collection.start_collection(settings,'done_inventory')
+
+
+def test_daily_resume_yields_only_to_running_audit(setup):
+    settings,worker=setup
+    identity=collection.start_collection(settings,'done_inventory')['id']
+    with Session(worker.engine) as db:
+        row=db.get(OperationJob,identity);row.status='auth_required'
+        db.add(OperationJob(job_key='synthetic-audit',idempotency_key='synthetic-audit',job_type='online_audit',status='queued',parameters_json='{}'))
+        db.commit()
+    assert collection.control_collection(settings,identity,'resume')['status']=='queued'
+
+
 def test_inventory_commits_pages_and_resumes_after_worker_restart(setup, monkeypatch):
     settings, worker = setup
     adapter = fake_browser(monkeypatch, [[item(i)] for i in range(1, 12)])
@@ -96,6 +118,24 @@ def test_inventory_commits_pages_and_resumes_after_worker_restart(setup, monkeyp
         assert row.completed_at == datetime(2026, 1, 2, 9)
         assert row.sender == "synthetic sender"
         assert row.processing_status == "discovered"  # No attachment work during inventory.
+
+
+@pytest.mark.parametrize('kind', ['done_inventory', 'done_login'])
+def test_busy_browser_requeues_claimed_desktop_job_instead_of_stranding_it(setup, kind):
+    settings, worker = setup
+    identifier = collection.start_collection(settings, kind)['id']
+    lease = collection.ResourceCoordinator(worker.engine).acquire('oa_browser', 'synthetic-other-worker', ttl_seconds=60, uses_local_gpu=False)
+    with Session(worker.engine) as db:
+        row = db.get(OperationJob, identifier)
+        row.status = 'running'
+        row.lease_owner = worker.owner
+        db.commit()
+    try:
+        {'done_inventory': collection.run_inventory, 'done_login': collection.run_login}[kind](worker, identifier)
+        assert job(worker.engine, identifier).status == 'queued'
+        assert job(worker.engine, identifier).progress_current == 0
+    finally:
+        collection.ResourceCoordinator(worker.engine).release(lease, 'synthetic-other-worker')
 
 
 def test_pause_preserves_checkpoint_and_resume_keeps_same_job(setup, monkeypatch):
@@ -333,3 +373,30 @@ def test_windows_credentials_roundtrip_and_origin_isolation():
     finally:
         delete_credential(origin)
     assert load_credential(origin) is None
+
+
+
+def test_lock_failure_resume_keeps_valid_inventory_checkpoint(setup, monkeypatch):
+    settings, worker = setup
+    fake_browser(monkeypatch, [[item(i)] for i in range(1, 12)])
+    identity = collection.start_collection(settings, 'done_inventory')['id']
+    collection.run_inventory(worker, identity)
+    with Session(worker.engine) as db:
+        row = db.get(OperationJob, identity)
+        row.status = 'failed'; row.last_error_code = 'desktop_collection_OperationalError'
+        db.commit()
+    collection.control_collection(settings, identity, 'resume')
+    assert json.loads(job(worker.engine, identity).parameters_json)['next_page'] == 11
+    collection.run_inventory(worker, identity)
+    assert job(worker.engine, identity).status == 'completed'
+
+
+
+def test_cleanup_error_cannot_downgrade_verified_inventory(setup, monkeypatch):
+    settings, worker = setup
+    fake_browser(monkeypatch, [[item(1)]])
+    identity = collection.start_collection(settings, 'done_inventory')['id']
+    collection.run_inventory(worker, identity)
+    collection._finish_collection(worker.engine, identity, 'failed', 'desktop_collection_OperationalError')
+    assert job(worker.engine, identity).status == 'completed'
+    assert job(worker.engine, identity).last_error_code is None

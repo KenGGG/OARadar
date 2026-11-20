@@ -37,6 +37,46 @@ def _item(session, key="synthetic", processing_status="downloaded"):
     return item, manifest
 
 
+def test_confirmed_empty_attachment_only_item_needs_no_source_review(session):
+    import json
+    from oa_knowledge.db.models import ArchiveClassificationPlan, ArchiveClassificationResult
+    item, manifest = _item(session, processing_status='no_attachment')
+    plan = ArchiveClassificationPlan(version='synthetic', spec_json=json.dumps({'delivery': {'attachments_only': True}}), source_sha256='0'*64, active=True)
+    session.add(plan); session.flush()
+    session.add(ArchiveClassificationResult(plan_id=plan.id, oa_item_key=item.oa_item_key,
+        input_sha256='1'*64, result_json=json.dumps({'classification_status':'needs_confirmation','archive_category_id':'UNKNOWN'})))
+    session.flush()
+    facts = delivery_facts(session, item)
+    assert facts['status'] == 'complete'
+    assert facts['classification_status'] == 'needs_review'
+    assert facts['expected'] == 0 and facts['index_required'] is False
+    manifest.no_attachment_confirmed = False
+    session.flush()
+    assert delivery_facts(session, item)['status'] == 'needs_review'
+
+
+def test_newer_library_decision_beats_later_legacy_write(session):
+    import json
+    from oa_knowledge.db.models import ArchiveClassificationPlan, ArchiveClassificationResult
+
+    item, _ = _item(session)
+    plan = ArchiveClassificationPlan(version="synthetic", spec_json=json.dumps({"delivery": {"attachments_only": True}}), source_sha256="0" * 64, active=True)
+    session.add(plan)
+    session.flush()
+    current = {"library_revision": "five-category-source-180", "library_metadata": True,
+               "classification_status": "classified", "archive_category_id": "GROUP"}
+    stale = {"classification_status": "needs_confirmation", "archive_category_id": "UNKNOWN"}
+    for index, value in enumerate((current, stale), 1):
+        session.add(ArchiveClassificationResult(plan_id=plan.id, oa_item_key=item.oa_item_key,
+                    input_sha256=str(index) * 64, result_json=json.dumps(value)))
+    file = _file(session, item)
+    _export(session, item, file)
+    facts = delivery_facts(session, item)
+    assert facts["archive_category_id"] == "GROUP"
+    assert facts["classification_status"] == "classified"
+    assert facts["status"] == "complete"
+
+
 def _file(session, item, key="one"):
     file = ArchivedFile(oa_item_id=item.id, original_name="synthetic.pdf",
                         attachment_key=key, file_role="direct_attachment",
@@ -348,7 +388,9 @@ def test_skipped_parse_is_partial_even_when_index_is_successful(session):
     file = _file(session, item)
     session.add(ParseJob(file_id=file.id, engine="old", engine_version="1", config_hash="old", status="skipped"))
     _export(session, item)
-    assert delivery_facts(session, item)["unsupported"] == 1
+    facts = delivery_facts(session, item)
+    assert facts["unsupported"] == 1
+    assert facts["attachment_status"][file.id] == "暂不支持转换"
 
 
 def test_changed_original_does_not_reuse_stale_successful_export(session):

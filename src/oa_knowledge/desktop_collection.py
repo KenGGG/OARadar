@@ -15,6 +15,20 @@ from oa_knowledge.platform_lock import lock_exclusive
 from oa_knowledge.web.local_conversion import process_running
 
 
+def open_batch_browser(factory, settings, headed=False):
+    candidate = factory(settings, headed=headed)
+    try:
+        candidate.__enter__()
+    except Exception:
+        import sys
+        try:
+            candidate.__exit__(*sys.exc_info())
+        except Exception:
+            pass
+        raise
+    return candidate
+
+
 def desktop_owner(settings):
     if os.name != 'nt':
         return None
@@ -68,6 +82,17 @@ def run_desktop_download(worker, job_id, browser=None):
     run_download(worker, job_id)
 
 
+def close_batch_browser(browser, settings, *args):
+    """Save the session and release its profile while the browser lease is held."""
+    from oa_knowledge.collector.browser import LoginState
+    try:
+        if not browser.page.is_closed() and browser.login_state() == LoginState.AUTHENTICATED:
+            from oa_knowledge.collector.session_cache import save_session
+            save_session(settings, browser.context)
+    finally:
+        browser.__exit__(*args)
+
+
 def run_desktop_collection(settings, config_path):
     import oa_knowledge.done_collection as collection
     from oa_knowledge.collector.browser import BrowserSession
@@ -84,21 +109,23 @@ def run_desktop_collection(settings, config_path):
 
         def __enter__(self):
             nonlocal browser
-            if browser is not None and (browser.page.is_closed() or (self.headed and not browser.headed)):
-                browser.__exit__(None, None, None)
-                browser = None
+            if browser is not None and (browser.page is None or browser.page.is_closed() or (self.headed and not browser.headed)):
+                previous, browser = browser, None
+                previous.__exit__(None, None, None)
             if browser is None:
-                browser = BrowserSession(self.settings, headed=self.headed)
-                browser.__enter__()
+                # __enter__ failures do not invoke __exit__. Never retain a
+                # partially initialized session for tomorrow's scheduled run.
+                browser = open_batch_browser(BrowserSession, self.settings, self.headed)
             return browser
 
         def __exit__(self, *args):
-            # Keep the authenticated browser alive across login and page batches.
-            # Some legacy OA servers revoke session cookies on browser exit.
-            from oa_knowledge.collector.browser import LoginState
-            if browser.login_state() == LoginState.AUTHENTICATED:
-                from oa_knowledge.collector.session_cache import save_session
-                save_session(self.settings, browser.context)
+            # Release Chrome before the caller releases its browser lease.
+            # An idle context still owns the persistent profile and can make
+            # the next audit/inventory process fail with TargetClosedError.
+            nonlocal browser
+            current, browser = browser, None
+            if current is not None:
+                close_batch_browser(current, self.settings, *args)
             return False
 
     collection.BrowserSession = SharedBrowser
@@ -145,6 +172,16 @@ def run_desktop_collection(settings, config_path):
                     else:
                         {'done_inventory': run_inventory, 'done_login': run_login, 'done_review': run_review}[kind](worker, job_id)
                 except Exception as exc:
+                    # Keep code locations only: exception messages/locals can
+                    # contain confidential OA records or browser URLs.
+                    import traceback
+                    frames = [{'file': os.path.basename(f.filename), 'line': f.lineno, 'function': f.name}
+                              for f in traceback.extract_tb(exc.__traceback__)]
+                    try:
+                        atomic_write_bytes(json.dumps({'job_id':job_id, 'error_type':type(exc).__name__,
+                            'frames':frames}).encode(), settings.runtime_root, 'desktop-collection-error.json')
+                    except OSError:
+                        pass
                     from oa_knowledge.done_collection import _finish_collection
                     _finish_collection(engine, job_id, 'failed', 'desktop_collection_' + type(exc).__name__)
                 with Session(engine) as db:

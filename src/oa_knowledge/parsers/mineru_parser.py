@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import mimetypes
+import re
 import shutil
 import tempfile
 import time
 import zipfile
 from io import BytesIO
 from pathlib import Path, PurePosixPath
-from urllib.parse import quote, urljoin, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit
 
 import httpx
 
@@ -94,6 +96,20 @@ def _validate_member(name: str) -> PurePosixPath:
     return member
 
 
+_OCR_CROP = re.compile(r"page_[0-9]+_(?:table|chart|image)_[0-9]+\.jpg", re.IGNORECASE)
+
+
+def markdown_crop_names(body: str) -> set[str]:
+    """Include image links, reference definitions, HTML and plain filename mentions."""
+    return {name.casefold() for name in _OCR_CROP.findall(html.unescape(unquote(body)))}
+
+
+def unused_ocr_crop(relative: PurePosixPath, mentioned: set[str]) -> bool:
+    return (relative.parent == PurePosixPath("images")
+            and bool(_OCR_CROP.fullmatch(relative.name))
+            and relative.name.casefold() not in mentioned)
+
+
 def _extract_mineru_zip(payload: bytes, destination: Path) -> Path:
     """Validate every member before extracting and return the main Markdown path."""
     try:
@@ -111,11 +127,21 @@ def _extract_mineru_zip(payload: bytes, destination: Path) -> Path:
             )
             if not markdown:
                 raise MineruResponseError("MinerU ZIP contains no Markdown result")
+            mentioned = set()
+            for info, relative in members:
+                if relative.suffix.lower() == ".md" and not info.is_dir():
+                    mentioned.update(markdown_crop_names(archive.read(info).decode("utf-8", errors="replace")))
             destination.mkdir(parents=True, exist_ok=False)
             for info, relative in members:
                 target = destination.joinpath(*relative.parts)
                 if info.is_dir():
                     target.mkdir(parents=True, exist_ok=True)
+                    continue
+                if relative == PurePosixPath("model_output.json") or unused_ocr_crop(relative, mentioned):
+                    # Validate the CRC even for regenerable OCR intermediates.
+                    with archive.open(info) as source:
+                        while source.read(1024 * 1024):
+                            pass
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(info) as source, target.open("wb") as output:

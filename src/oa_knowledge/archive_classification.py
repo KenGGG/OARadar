@@ -20,7 +20,14 @@ from oa_knowledge.title_screening import safe_segment, title_hash
 CATEGORIES = {"SELF": "01_本公司资料", "GROUP": "02_集团及成员企业", "EXTERNAL": "03_外部机构来文",
               "PUBLICATION": "04_刊物与学习资料", "UNKNOWN": "05_待确认"}
 RULES = ["C01", "C02", "C03", "C04", "C99"]
-CLASSIFIER_REVISION = "five-category-source-11"
+CLASSIFIER_REVISION = "five-category-source-211"
+
+
+def library_result_priority(value: dict) -> tuple[int, int]:
+    """Prevent a stale consumer's later write from superseding newer rules."""
+    revision = value.get('library_revision')
+    match = re.fullmatch(r'five-category-source-(\d+)', revision or '')
+    return (int(bool(revision)), int(match[1]) if match else -1)
 
 
 def validate_spec(spec: dict) -> None:
@@ -60,8 +67,31 @@ def validate_spec(spec: dict) -> None:
         if not record.get("name") or not record.get("title_pattern"):
             raise ValueError("刊物系列名称与表达式不可为空")
         re.compile(record["title_pattern"])
+    validate_group_assignments(spec.get('group_assignment_rules', []),
+                               {record['id'] for record in spec['mappings']['group_organizations']})
     from oa_knowledge.archive_patterns import validate_second_pass
     validate_second_pass(spec.get("second_pass", {}))
+
+
+def validate_group_assignments(assignments, group_ids):
+    if not isinstance(assignments, list):
+        raise ValueError('group_assignment_rules must be a list')
+    fields = {'mapping_id', 'original_sender', 'relay_sender', 'title_pattern'}
+    for assignment in assignments:
+        if (not isinstance(assignment, dict) or not fields <= set(assignment) <= fields | {'body_pattern'}
+                or any(not isinstance(assignment[field], str) or not assignment[field].strip()
+                       for field in ('relay_sender', 'title_pattern'))
+                or (assignment['original_sender'] is not None
+                    and (not isinstance(assignment['original_sender'], str) or not assignment['original_sender'].strip()))
+                or ('body_pattern' in assignment
+                    and (not isinstance(assignment['body_pattern'], str) or not assignment['body_pattern'].strip()))
+                or (assignment['original_sender'] is None and 'body_pattern' not in assignment)
+                or (assignment['mapping_id'] is not None and
+                    (not isinstance(assignment['mapping_id'], str) or assignment['mapping_id'] not in group_ids))):
+            raise ValueError('group_assignment_rules entries require a relay sender, title pattern, and original sender or verified body pattern')
+        re.compile(assignment['title_pattern'])
+        if 'body_pattern' in assignment:
+            re.compile(assignment['body_pattern'])
 
 
 class ArchiveRules:
@@ -88,6 +118,29 @@ class ArchiveRules:
                 if re.fullmatch(record["issuer_name_pattern"], name):
                     matches[record["id"]] = (category, record)
         return list(matches.values())
+
+    def group_assignment(self, title: str, relay_sender: str | None, local_assignments=(), *, verified_body=None) -> dict | None:
+        """Apply locally configured original sender, relay and assignment topic together."""
+        assignments = (*self.spec.get('group_assignment_rules', []), *local_assignments)
+        if not assignments or not relay_sender:
+            return None
+        original = re.search(r'\(由([^()\r\n]{1,60})原发\)\s*$', unicodedata.normalize('NFKC', title))
+        def normalize_person(value):
+            return unicodedata.normalize('NFKC', value).strip() if value is not None else None
+        original_sender = normalize_person(original[1]) if original else None
+        normalized_title = self.normalize(title)
+        matched_ids = {
+            entry['mapping_id'] for entry in assignments
+            if normalize_person(entry['original_sender']) == original_sender
+            and normalize_person(entry['relay_sender']) == normalize_person(relay_sender)
+            and re.fullmatch(entry['title_pattern'], normalized_title)
+            and ('body_pattern' not in entry or (verified_body is not None and re.search(entry['body_pattern'], verified_body)))
+        }
+        if len(matched_ids) == 1:
+            if None in matched_ids:
+                return {'id': None, 'name': None}
+            return next(record for category, record in self.records if category == 'GROUP' and record['id'] in matched_ids)
+        return None
 
     def primary_group_code(self, title: str):
         """A leading group document code identifies the OA main document.
@@ -148,6 +201,15 @@ class ArchiveRules:
                 result[record["id"]] = (category, record)
             elif re.match(r"[、与和及]", rest):
                 heading = re.split(r"关于|印发|发布|通知|通报", title, maxsplit=1)[0]
+                if heading == title:
+                    continue
+                # The entire co-issuer segment must consist of known issuer
+                # names and separators. Lists of supervised companies in a
+                # body paragraph are not joint issuing letterheads.
+                issuer = '(?:' + '|'.join('(?:' + other['issuer_name_pattern'] + ')'
+                                         for _, other in self.records) + ')'
+                if not re.fullmatch(issuer + r'(?:\s*[、与和及]\s*' + issuer + r')+\s*', heading):
+                    continue
                 for other_category, other in self.records:
                     if re.search(other["issuer_name_pattern"], heading):
                         result[other["id"]] = (other_category, other)
@@ -270,9 +332,11 @@ class ArchiveContext:
         self.enriched = {}
         for record in self.results.values():
             result = json.loads(record.result_json)
-            if result.get("library_revision") == CLASSIFIER_REVISION and result.get("library_metadata"):
+            if result.get("library_revision") and result.get("library_metadata"):
                 identity = (record.oa_item_key, result["library_metadata"])
-                if identity not in self.enriched or record.id > self.enriched[identity].id:
+                previous = self.enriched.get(identity)
+                old_priority = library_result_priority(json.loads(previous.result_json)) if previous else (-1, -1)
+                if previous is None or (library_result_priority(result), record.id) > (old_priority, previous.id):
                     self.enriched[identity] = record
         self.issuers = {}
         for evidence in session.scalars(select(TitleReviewEvidence).order_by(TitleReviewEvidence.id)):

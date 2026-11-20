@@ -17,12 +17,12 @@ from oa_knowledge.source_roles import MARKDOWN_SOURCE_ROLES
 
 
 def delivery_facts(session: Session, item: OAItem) -> dict[str, Any]:
-    return delivery_facts_map(session, [item])[item.id]
+    return delivery_facts_map(session, [item], include_attachment_status=True)[item.id]
 
 
 def delivery_facts_map(
     session: Session, items: list[OAItem] | None = None,
-    *, file_exists: Callable[[str], bool] | None = None,
+    *, include_attachment_status: bool = False, file_exists: Callable[[str], bool] | None = None,
 ) -> dict[int, dict[str, Any]]:
     """Load facts in batches; legacy exports may identify only their source file."""
     if items is None:
@@ -46,16 +46,18 @@ def delivery_facts_map(
     if attachments_only:
         from oa_knowledge.db.models import ArchiveClassificationPlan, ArchiveClassificationResult
         plan = session.scalar(select(ArchiveClassificationPlan).where(ArchiveClassificationPlan.active.is_(True)))
+        from oa_knowledge.archive_classification import library_result_priority
         for record in session.scalars(select(ArchiveClassificationResult).where(
             ArchiveClassificationResult.plan_id == plan.id, ArchiveClassificationResult.oa_item_key.in_(keys)
         ).order_by(ArchiveClassificationResult.id)):
-            from oa_knowledge.archive_classification import CLASSIFIER_REVISION
-            payload=json.loads(record.result_json)
-            previous=source_decisions.get(record.oa_item_key,{})
-            previous_enriched=previous.get('library_revision')==CLASSIFIER_REVISION and previous.get('library_metadata')
-            enriched=payload.get('library_revision')==CLASSIFIER_REVISION and payload.get('library_metadata')
-            if previous_enriched and not enriched:continue
-            source_decisions[record.oa_item_key] = payload
+            payload = json.loads(record.result_json)
+            previous = source_decisions.get(record.oa_item_key)
+            if previous is None or (
+                library_result_priority(payload), bool(payload.get("library_metadata"))
+            ) >= (
+                library_result_priority(previous), bool(previous.get("library_metadata"))
+            ):
+                source_decisions[record.oa_item_key] = payload
     # "primary" is the pre-role-migration source attachment role.
     files = list(session.execute(select(ArchivedFile.id, ArchivedFile.oa_item_id, ArchivedFile.sha256).where(
         ArchivedFile.oa_item_id.in_(item_ids),
@@ -98,12 +100,15 @@ def delivery_facts_map(
         index = indexes[0] if indexes else None
         sources = files_by_item[item.id]
         successful = unsupported = failed = running = 0
+        attachment_status = {}
         for file in sources:
             exports = exports_by_file[file.id]
             current_export = exports[0] if exports else None
             if current_export and current_export.status == "success" and (not file.sha256 or current_export.source_sha256 == file.sha256) and (
                 file_exists is None or file_exists(current_export.markdown_relpath)):
                 successful += 1
+                if include_attachment_status:
+                    attachment_status[file.id] = "已生成 Markdown"
                 continue  # A repaired delivery supersedes previous parser attempts.
             statuses = {row.status for row in jobs_by_file[file.id]}
             if current_export:
@@ -111,6 +116,14 @@ def delivery_facts_map(
             unsupported += bool(statuses & {"unsupported", "skipped"})
             failed += "failed" in statuses
             running += "running" in statuses
+            if include_attachment_status:
+                attachment_status[file.id] = (
+                    "转换失败" if "failed" in statuses else
+                    "暂不支持转换" if statuses & {"unsupported", "skipped"} else
+                    "转换中" if "running" in statuses else
+                    "原件已变更，需重新转换" if current_export and file.sha256 and current_export.source_sha256 != file.sha256 else
+                    "尚无有效 Markdown"
+                )
         index_status = index.status if index else "pending"
         if index and index_status == "success" and file_exists is not None and not file_exists(index.markdown_relpath):
             index_status = "pending"
@@ -125,6 +138,10 @@ def delivery_facts_map(
             status, reason = "needs_review", "未发现附件，但缺少无附件确认，请重新核对归档"
         elif processing == "skipped" or classification == "excluded":
             status, reason = "excluded", "已按规则排除"
+        elif attachments_only and no_attachment and not sources:
+            # There is no knowledge document to classify or publish. Keep the
+            # unresolved source metadata, but do not invent a delivery blocker.
+            status, reason = "complete", None
         elif classification == "needs_review":
             status, reason = "needs_review", "分类需要人工复核"
         elif failed or index_failed:
@@ -149,5 +166,7 @@ def delivery_facts_map(
             "index_required": not attachments_only,
             "classification_status": classification, "reason": reason,
             "archive_category_id": source_decision.get('archive_category_id'),
+            "source_review_reason": source_decision.get("classification_reason") if status == "needs_review" and reason == "分类需要人工复核" else None,
+            **({"attachment_status": attachment_status} if include_attachment_status else {}),
         }
     return result

@@ -44,3 +44,74 @@ def test_rejects_paths_outside_runtime_and_invalid_counts(tmp_path,monkeypatch):
     assert not read_local_conversion(settings)['available']
     (settings.runtime_root/'local-conversion.json').write_text(json.dumps({'progress_relpath':'../outside.json'}))
     assert not read_local_conversion(settings)['available']
+
+
+def pipeline_seed(tmp_path,monkeypatch):
+    from oa_knowledge.db.migrate import upgrade_database
+    from oa_knowledge.db.engine import create_db_engine
+    from sqlalchemy.orm import Session
+    from oa_knowledge.db.models import PipelineTask
+    settings,_=seed(tmp_path,monkeypatch,stage='local_conversion_finished')
+    upgrade_database(settings.database_path)
+    engine=create_db_engine(settings.database_path)
+    with Session(engine) as db:
+        for number,key,status in [(1,'synthetic-a','failed'),(2,'synthetic-a','local_queued'),(3,'synthetic-b','running')]:
+            db.add(PipelineTask(id=number,queue_name='markdown_delivery',priority=10,logical_item_key=key,
+                stage='parse',status=status,idempotency_key=f'synthetic-{number}',payload_json='{}'))
+        db.commit()
+    (settings.runtime_root/'local-delivery-worker.json').write_text(json.dumps({'pid':12345,'heartbeat_at':datetime.now(timezone.utc).isoformat()}),encoding='utf8')
+    return settings,engine
+
+
+def test_current_queue_overrides_finished_snapshot_and_superseded_failure(tmp_path,monkeypatch):
+    from sqlalchemy.orm import Session
+    settings,engine=pipeline_seed(tmp_path,monkeypatch)
+    try:
+        with Session(engine) as db:
+            result=local_delivery_progress(settings,db)
+        assert result['source']=='pipeline' and result['status']=='running'
+        assert result['queued']==result['waiting_items']==result['running']==1
+        assert result['historical_failed']==1 and result['failed']==0
+    finally:engine.dispose()
+
+
+def test_stale_pipeline_heartbeat_is_not_healthy(tmp_path,monkeypatch):
+    from oa_knowledge.web.local_conversion import read_pipeline_conversion
+    settings,engine=pipeline_seed(tmp_path,monkeypatch)
+    try:
+        (settings.runtime_root/'local-delivery-worker.json').write_text(json.dumps({'pid':12345,'heartbeat_at':'2020-01-01T00:00:00+00:00'}))
+        result=read_pipeline_conversion(settings)
+        assert result['stale'] and result['status']=='unknown'
+    finally:engine.dispose()
+
+
+def test_checkpoint_stall_is_distinct_from_worker_liveness(tmp_path,monkeypatch):
+    import os,time
+    from sqlalchemy.orm import Session
+    from oa_knowledge.db.models import OAItem,ArchivedFile,ParseJob,PipelineTask,ContentObject
+    from oa_knowledge.web.local_conversion import read_pipeline_conversion
+    settings,engine=pipeline_seed(tmp_path,monkeypatch)
+    try:
+        with Session(engine) as db:
+            db.add(OAItem(id=1,oa_item_key='synthetic-b',title='Synthetic',source_channel='done'))
+            db.add(ContentObject(id=1,sha256='a'*64))
+            db.flush()
+            db.add(ArchivedFile(id=1,oa_item_id=1,content_object_id=1,original_name='synthetic.rar',attachment_key='synthetic',file_role='direct_attachment',source_container_key='root'))
+            db.flush()
+            db.add(ParseJob(id=1,file_id=1,engine='archive',engine_version='test',config_hash='a'*64,status='queued'))
+            db.get(PipelineTask,3).payload_json=json.dumps({'repair_file_ids':[1]})
+            db.commit()
+        path=settings.parse_work_root/'parse/1/artifact-1/member/member-result.json'
+        path.parent.mkdir(parents=True);path.write_text('{}')
+        old=time.time()-max(1800,settings.mineru.read_timeout_seconds*2)-60
+        os.utime(path,(old,old))
+        result=read_pipeline_conversion(settings)
+        assert result['stall_suspected'] and result['member_checkpoints']==1
+        assert not result['stale']
+        with Session(engine) as db:
+            db.get(PipelineTask,3).payload_json='{}'
+            db.commit()
+        os.utime(path,None)
+        current=read_pipeline_conversion(settings)
+        assert not current['stall_suspected'] and current['member_checkpoints']==1
+    finally:engine.dispose()

@@ -532,7 +532,10 @@ def _overall_status(done: dict, pending: dict, attention: list[dict]) -> str:
 
 def local_delivery_progress(settings: Settings, session=None) -> dict[str, Any]:
     """Read one atomic batch snapshot; never infer success from processing count."""
-    from oa_knowledge.web.local_conversion import read_local_conversion
+    from oa_knowledge.web.local_conversion import read_local_conversion, read_pipeline_conversion
+    pipeline = read_pipeline_conversion(settings, session)
+    if pipeline is not None:
+        return pipeline
     live = read_local_conversion(settings, session)
     if live is not None:
         return live
@@ -581,11 +584,20 @@ def simple_status(settings: Settings) -> dict[str, Any]:
             attention = _attention_list({"failed_items": workflows["archive"]["failed"]}, pending)
             for count, status, label in (
                 (workflows["markdown"]["failed"], "failed", "Markdown 交付失败"),
-                (workflows["markdown"]["review"], "needs_review", "Markdown 分类或来源需复核"),
+                (workflows["markdown"]["review"], "needs_review", "文档交付需人工核对"),
                 (workflows["markdown"]["partial"], "partial", "Markdown 部分交付"),
             ):
                 if count:
-                    attention.append({"label": f"{count} 项{label}", "severity": "warning" if status == "partial" else "error", "jump": "markdown", "filter": status})
+                    matches = [row for row in facts.values() if row["status"] == status]
+                    breakdown = None
+                    if status == "needs_review":
+                        source = sum(row["reason"] == "分类需要人工复核" for row in matches)
+                        converted = sum(row["reason"] == "分类需要人工复核" and 0 < row["expected"] == row["successful"] for row in matches)
+                        breakdown = f"来源待核对 {source} 项，其中 {converted} 项附件已全部转为 Markdown。原件证据待核对 {len(matches) - source} 项。"
+                    elif status == "partial":
+                        unsupported = sum(row["unsupported"] > 0 for row in matches)
+                        breakdown = f"{unsupported} 项含暂不支持转换的附件；其余 {len(matches) - unsupported} 项缺少有效附件输出或索引。"
+                    attention.append({"label": f"{count} 项{label}", "detail": breakdown, "severity": "warning" if status == "partial" else "error", "jump": "markdown", "filter": status})
             overall_status = _overall_status(done, pending, attention)
             return {
                 "generated_at": datetime.now(timezone.utc).isoformat(),

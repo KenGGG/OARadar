@@ -81,7 +81,11 @@ def main():
                 record = existing[0] if existing else None
                 key = record.attachment_key if record else 'manual-import:sha256:' + entry['sha256']
                 descriptor = DirectAttachment(key, path.name, None, entry['size_bytes'])
-                relative = directory / _attachment_relname(descriptor)
+                # Canonical OA IDs may be linked after a manual import. Keep
+                # the already recorded archive path when importing again, so
+                # that identity reconciliation never creates a second copy.
+                relative = (PurePosixPath(record.local_relpath) if record and record.local_relpath
+                            else directory / _attachment_relname(descriptor))
                 target = (root / relative).resolve()
                 if not target.is_relative_to(destination):
                     raise ValueError('Unsafe attachment filename')

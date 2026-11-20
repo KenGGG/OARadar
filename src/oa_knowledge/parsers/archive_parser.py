@@ -11,6 +11,18 @@ LIMIT_MEMBER=200*1024*1024
 LIMIT_FILES=3000
 
 
+def _sync_metadata(name, size):
+    # WeDrive puts small hidden sync-state records beside business files.
+    # They are not documents; large/ambiguous names still require review.
+    basename = PurePosixPath(name.replace('\\', '/')).name
+    if basename == '.WeDrive' and 0 <= size <= 4096:
+        return True
+    # Office ownership/lock files are not the business document. Bound the
+    # size and known suffixes so ambiguous large files still require review.
+    return (basename.startswith('~$') and 0 < size <= 1024 and
+            PurePosixPath(basename).suffix.lower() in {'.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx'})
+
+
 def _seven_zip():
     binary=shutil.which('7z') or shutil.which('7zz')
     if binary:return binary
@@ -35,6 +47,7 @@ def _members(source,target,budget,depth):
         with zipfile.ZipFile(source)as archive:
             for number,info in enumerate(archive.infolist()):
                 if info.is_dir()or info.filename.startswith('__MACOSX/')or Path(info.filename).name.lower()in {'.ds_store','thumbs.db'}:continue
+                if _sync_metadata(info.filename, info.file_size):continue
                 if info.flag_bits&1:raise RuntimeError('encrypted_archive')
                 reserve(info.filename,info.file_size)
                 extension=Path(info.filename).suffix.lower()
@@ -47,6 +60,9 @@ def _members(source,target,budget,depth):
                         if size>LIMIT_MEMBER:raise RuntimeError('archive_member_size_limit')
                         out.write(data)
                 yield info.filename,dest
+                # Child products and checkpoints live in parsed-* directories.
+                # Retrying recreates this input from the protected archive.
+                dest.unlink(missing_ok=True)
     else:
         binary=_seven_zip()
         listing=subprocess.run([binary,'l','-slt','-sccUTF-8','-p__oaradar_no_password__',str(source)],capture_output=True,timeout=60)
@@ -56,6 +72,7 @@ def _members(source,target,budget,depth):
         for block in re.split(r'\r?\n\r?\n',body.strip()):
             fields=dict(line.split(' = ',1)for line in block.splitlines()if ' = 'in line)
             if not fields.get('Path')or fields.get('Folder')=='+'or fields.get('Attributes','').startswith('D'):continue
+            if 'H' in fields.get('Attributes','') and _sync_metadata(fields['Path'],int(fields.get('Size',0))):continue
             if fields.get('Encrypted')=='+':raise RuntimeError('encrypted_archive')
             name=fields['Path'];reserve(name,int(fields.get('Size',0)));entries.append(name)
         for n,name in enumerate(entries):
@@ -65,6 +82,7 @@ def _members(source,target,budget,depth):
                 process=subprocess.run([binary,'x','-so','-spd','-p__oaradar_no_password__',str(source),'--',name],stdout=out,stderr=subprocess.PIPE,timeout=120)
             if process.returncode or dest.stat().st_size>LIMIT_MEMBER:raise RuntimeError('archive_extraction_failed')
             yield name,dest
+            dest.unlink(missing_ok=True)
 
 
 def parse_with_archive(file_path:Path,output_dir:Path,*,settings,profile_version='legacy')->ParseResult:
@@ -83,7 +101,7 @@ def parse_with_archive(file_path:Path,output_dir:Path,*,settings,profile_version
                 text=walk(member,child,depth+1)
             else:
                 if kind.status_code!='parseable':raise RuntimeError('archive_entry_unsupported:'+name)
-                engine='mineru'if kind.actual_file_type in {'pdf','png','jpg','jpeg','tiff','tif','bmp'}else 'libreoffice'if kind.actual_file_type in {'doc','xls','ppt','pptx'}else 'markitdown'
+                engine='ofd'if kind.actual_file_type=='ofd'else 'mineru'if kind.actual_file_type in {'pdf','png','jpg','jpeg','tiff','tif','bmp'}else 'libreoffice'if kind.actual_file_type in {'doc','xls','ppt','pptx'}else 'markitdown'
                 checkpoint=child/'member-result.json';result=None
                 fingerprint=hashlib.sha256(member.read_bytes()).hexdigest()
                 if checkpoint.is_file():
@@ -110,4 +128,4 @@ def parse_with_archive(file_path:Path,output_dir:Path,*,settings,profile_version
         if not sections:raise RuntimeError('archive_has_no_convertible_members')
         return '\n\n'.join(sections)
     text=walk(Path(file_path),root/'members',0);product=root/'document.md';product.write_text(text,encoding='utf8')
-    return ParseResult(product,'archive','archive-v1',min(qualities,default=0),text_length=len(text),profile_version=profile_version)
+    return ParseResult(product,'archive','archive-v3',min(qualities,default=0),text_length=len(text),profile_version=profile_version)

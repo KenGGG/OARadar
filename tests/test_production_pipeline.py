@@ -22,6 +22,37 @@ def _queue(config_file: Path) -> tuple[ProductionQueue, object]:
     return ProductionQueue(engine), settings
 
 
+def test_retry_preserves_local_delivery_queue(config_file):
+    queue, _ = _queue(config_file)
+    with Session(queue.engine) as db:
+        for key, payload in [('local', '{"local_delivery":true}'), ('normal', '{}')]:
+            db.add(PipelineTask(queue_name='markdown_delivery', priority=50, logical_item_key=key,
+                stage='classify', status='failed', recoverable=True,
+                idempotency_key='synthetic-retry-' + key, payload_json=payload))
+        db.commit()
+    assert queue.retry_failed() == 2
+    with Session(queue.engine) as db:
+        tasks = {t.logical_item_key: t for t in db.scalars(select(PipelineTask))}
+        assert tasks['local'].status == 'local_queued'
+        assert tasks['normal'].status == 'queued'
+
+
+def test_expired_local_delivery_keeps_queue_during_recovery(config_file):
+    from datetime import datetime, timedelta, timezone
+    queue, _ = _queue(config_file)
+    with Session(queue.engine) as db:
+        task = PipelineTask(queue_name='markdown_delivery', priority=50,
+            logical_item_key='synthetic-expired', stage='classify', status='running',
+            idempotency_key='synthetic-expired', payload_json='{"local_delivery":true}',
+            lease_owner='synthetic-live-owner', lease_expires_at=datetime.now(timezone.utc)-timedelta(minutes=1))
+        db.add(task)
+        db.commit()
+        task_id = task.id
+    assert queue.recover_abandoned(lambda owner: True, task_ids=(task_id,)) == 1
+    with Session(queue.engine) as db:
+        assert db.get(PipelineTask, task_id).status == 'local_queued'
+
+
 def test_temporary_resource_failure_keeps_retrying_after_attempt_limit(config_file):
     queue, _ = _queue(config_file)
     task_id = queue.enqueue('realtime_done', 'done:temporary', 'done_capture_and_archive', 'temporary')

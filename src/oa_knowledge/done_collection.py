@@ -7,18 +7,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, or_, select, text
 from sqlalchemy.orm import Session
 
 from oa_knowledge.collector import BrowserSession, DoneAdapter, LoginState
 from oa_knowledge.config import Settings, load_settings
 from oa_knowledge.constants import LEASE_TTL
-from oa_knowledge.db.engine import create_db_engine
+from oa_knowledge.db.engine import create_db_engine, begin_immediate
 from oa_knowledge.db.models import OAManifestItem, OAManifestSync, OperationJob
 from oa_knowledge.full_manifest import classify_manifest_rows, effective_exclusion_keywords, upsert_manifest_page
 from oa_knowledge.resources import ResourceCoordinator
 
 JOB_TYPES = ("done_inventory", "done_download", "done_login", "done_review")
+LOGIN_RESULT_VISIBLE_MS = 15_000
 ACTIVE = ("queued", "running", "paused", "auth_required")
 SUGGESTIONS = (
     ("出差申请", "通常为个人事务"), ("请假申请", "通常为个人事务"),
@@ -88,10 +89,13 @@ def start_collection(settings: Settings, kind: str) -> dict:
     engine = create_db_engine(settings.database_path)
     try:
         with Session(engine) as session:
-            session.execute(text("BEGIN IMMEDIATE"))
-            # Serialize against any existing OA operation, including retired jobs.
-            active = session.scalar(select(OperationJob).where(OperationJob.status.in_(("queued", "running")))
-                                    .order_by(OperationJob.id.desc()).limit(1))
+            begin_immediate(session)
+            # A queued audit yields between batches; it must not permanently
+            # prevent daily sync/login from entering the browser lease queue.
+            active_query = select(OperationJob).where(OperationJob.status.in_(("queued", "running")))
+            if kind in {'done_inventory', 'done_download', 'done_login'}:
+                active_query = active_query.where(or_(OperationJob.job_type != 'online_audit', OperationJob.status != 'queued'))
+            active = session.scalar(active_query.order_by(OperationJob.id.desc()).limit(1))
             if active:
                 if active.job_type == kind:
                     return _job_dict(active)
@@ -142,7 +146,7 @@ def control_collection(settings: Settings, job_id: int, action: str) -> dict:
     engine = create_db_engine(settings.database_path)
     try:
         with Session(engine) as session:
-            session.execute(text("BEGIN IMMEDIATE"))
+            begin_immediate(session)
             job = session.get(OperationJob, job_id)
             if job is None or job.job_type not in JOB_TYPES:
                 raise ValueError("collection task not found")
@@ -156,14 +160,18 @@ def control_collection(settings: Settings, job_id: int, action: str) -> dict:
                     job.lease_owner = None
                     job.lease_expires_at = None
             elif action == "resume" and job.status in {"paused", "auth_required", "failed"}:
-                other = session.scalar(select(OperationJob.id).where(OperationJob.id != job.id,
-                                       OperationJob.status.in_(("queued", "running"))).limit(1))
+                others = select(OperationJob.id).where(OperationJob.id != job.id,
+                                       OperationJob.status.in_(("queued", "running")))
+                if job.job_type in {'done_inventory', 'done_download', 'done_login'}:
+                    others = others.where(or_(OperationJob.job_type != 'online_audit', OperationJob.status != 'queued'))
+                other = session.scalar(others.limit(1))
                 if other:
                     raise ValueError("已有 OA 任务正在运行")
                 params["pause_requested"] = False
                 params.pop("timed_out_item", None)
                 params["deferred_keys"] = []
-                if job.job_type == "done_inventory" and job.status == "failed":
+                if (job.job_type == "done_inventory" and job.status == "failed"
+                        and job.last_error_code not in {"desktop_collection_OperationalError", "worker_exception_ImportError"}):
                     params.update(next_page=1, keys=[], page_signatures={})
                 if job.job_type == "done_download":
                     for row in session.scalars(select(OAManifestItem).where(OAManifestItem.oa_item_key.in_(params["keys"]))):
@@ -213,10 +221,11 @@ def run_inventory(worker, job_id: int) -> None:
     coordinator = ResourceCoordinator(engine)
     lease = coordinator.acquire("oa_browser", worker.owner, ttl_seconds=1800, uses_local_gpu=False)
     if lease is None:
+        _finish_collection(engine, job_id, "queued")
         return
     try:
         with Session(engine) as session:
-            session.execute(text("BEGIN IMMEDIATE"))
+            begin_immediate(session)
             job = session.get(OperationJob, job_id)
             params = _params(job)
             if params.get("pause_requested"):
@@ -279,7 +288,7 @@ def run_inventory(worker, job_id: int) -> None:
                 params["next_page"] = page_number + 1
                 params["page_signatures"][str(page_number)] = _signature(items)
                 with Session(engine) as session:
-                    session.execute(text("BEGIN IMMEDIATE"))
+                    begin_immediate(session)
                     upsert_manifest_page(session, items)
                     job = session.get(OperationJob, job_id)
                     params["pause_requested"] = _params(job).get("pause_requested", False)
@@ -313,8 +322,12 @@ def run_inventory(worker, job_id: int) -> None:
 
 def _finish_collection(engine, job_id: int, status: str, error: str | None = None) -> None:
     with Session(engine) as session:
-        session.execute(text("BEGIN IMMEDIATE"))
+        begin_immediate(session)
         job = session.get(OperationJob, job_id)
+        # Releasing a browser lease can fail after the final checkpoint was
+        # committed. Cleanup errors must not undo a verified completed result.
+        if job.status == 'completed' and status == 'failed':
+            return
         if status == "queued" and _params(job).get("pause_requested"):
             status = "paused"
         job.status = status
@@ -332,7 +345,7 @@ def run_download(worker, job_id: int) -> None:
     import sys
     settings = _collection_settings(worker, job_id)
     with Session(worker.engine) as session:
-        session.execute(text("BEGIN IMMEDIATE"))
+        begin_immediate(session)
         job = session.get(OperationJob, job_id)
         params = _params(job)
         if params.get("pause_requested"):
@@ -363,7 +376,7 @@ def run_download(worker, job_id: int) -> None:
     def heartbeat():
         stop_child = False
         with Session(worker.engine) as session:
-            session.execute(text("BEGIN IMMEDIATE"))
+            begin_immediate(session)
             job = session.get(OperationJob, job_id)
             params = _params(job)
             rows = list(session.scalars(select(OAManifestItem).where(OAManifestItem.oa_item_key.in_(params["keys"]))))
@@ -427,6 +440,7 @@ def run_login(worker, job_id: int) -> None:
     coordinator = ResourceCoordinator(worker.engine)
     lease = coordinator.acquire("oa_browser", worker.owner, ttl_seconds=180, uses_local_gpu=False)
     if lease is None:
+        _finish_collection(worker.engine, job_id, "queued")
         return
     with Session(worker.engine) as session:
         job = session.get(OperationJob, job_id)
@@ -437,6 +451,15 @@ def run_login(worker, job_id: int) -> None:
         with BrowserSession(settings, headed=True) as browser:
             browser.page.bring_to_front()
             state = browser.login_with_saved_credentials(300)
+            if state == LoginState.AUTHENTICATED:
+                # Explicit "open browser login" must remain observable even
+                # when the normal saved-credential login succeeds immediately.
+                try:
+                    browser.page.bring_to_front()
+                    browser.page.wait_for_timeout(LOGIN_RESULT_VISIBLE_MS)
+                except Exception:
+                    if not browser.page.is_closed():
+                        raise
         _finish_collection(worker.engine, job_id, "completed" if state == LoginState.AUTHENTICATED else "auth_required",
                            None if state == LoginState.AUTHENTICATED else "登录未完成，请检查账号或验证码")
     finally:
@@ -446,7 +469,8 @@ def run_login(worker, job_id: int) -> None:
 def run_review(worker, job_id: int) -> None:
     """Checkpoint body previews without changing download recommendations."""
     from contextlib import ExitStack
-    from urllib.parse import urlencode, urljoin
+    from urllib.parse import urlencode
+    from oa_knowledge.collector.urls import detail_url
     from oa_knowledge.collector.detail import AuthRequiredError
     from oa_knowledge.collector.review import preview_detail
     from oa_knowledge.db.models import TitleReviewEvidence
@@ -477,6 +501,15 @@ def run_review(worker, job_id: int) -> None:
                         TitleReviewEvidence.oa_item_key == row.oa_item_key,
                         TitleReviewEvidence.title_sha256 == digest).order_by(TitleReviewEvidence.id.desc()).limit(1))
                     evidence = json.loads(existing.payload_json) if existing else cached_body_evidence(session, row, settings)
+                    previous_evidence = evidence
+                    refresh_labels = params.get('refresh_attachment_labels') is True and (
+                        evidence is None or evidence.get('attachment_label_scope') != 'visible_form_fields')
+                    refresh_body = params.get('refresh_body') is True and (
+                        evidence is None or not (evidence.get('body') or '').strip())
+                    refresh_forwarded = params.get('refresh_forwarded_edoc') is True and (
+                        evidence is None or not evidence.get('forwarded_edoc_evidence'))
+                    if refresh_labels or refresh_body or refresh_forwarded:
+                        evidence = None
                     identity, page_number = row.workitem_id_text, row.list_page
                 if evidence is None:
                     if browser is None:
@@ -487,12 +520,18 @@ def run_review(worker, job_id: int) -> None:
                         adapter.open_list()
                     adapter.navigate_to_page(page_number)
                     link = adapter.detail_link_for_item(identity)
-                    url = urljoin(browser.base_url + "/", link) if link else f"{browser.base_url}{settings.browser.context_path}/collaboration/collaboration.do?" + urlencode(
+                    url = detail_url(browser.base_url, link, settings.browser.context_path) if link else f"{browser.base_url}{settings.browser.context_path}/collaboration/collaboration.do?" + urlencode(
                         {"method": "summary", "openFrom": "listDone", "affairId": identity, "showTab": "1"})
-                    evidence = preview_detail(browser.context, url, browser.base_url)
+                    if refresh_forwarded:
+                        evidence = preview_detail(browser.context, url, browser.base_url, forwarded_title=row.title)
+                    else:
+                        evidence = preview_detail(browser.context, url, browser.base_url)
+                    if (refresh_labels or refresh_forwarded) and not evidence.get('body') and previous_evidence and previous_evidence.get('body'):
+                        evidence.update(body=previous_evidence['body'], body_truncated=previous_evidence.get('body_truncated', False),
+                                        body_retained_from_evidence_id=existing.id if existing else None)
                 with Session(worker.engine) as session:
-                    session.execute(text("BEGIN IMMEDIATE"))
-                    if existing is None:
+                    begin_immediate(session)
+                    if existing is None or refresh_labels or refresh_body or refresh_forwarded:
                         evidence["suggestion"] = body_suggestion(session, evidence)
                         session.add(TitleReviewEvidence(oa_item_key=keys[index], title_sha256=digest,
                                                        payload_json=json.dumps(evidence, ensure_ascii=False)))

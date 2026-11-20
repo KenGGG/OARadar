@@ -1,5 +1,6 @@
+import { api, postApi } from "../lib/api"
 import { useEffect, useState } from "react"
-import { api, postApi } from "../App"
+
 
 type Mapping = { id: string; name: string; issuer_name_pattern?: string; document_code_pattern?: string; title_pattern?: string }
 type Condition = { op: string; field?: string; value?: string; conditions?: Condition[]; condition?: Condition }

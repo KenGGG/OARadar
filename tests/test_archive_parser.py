@@ -18,6 +18,10 @@ def test_zip_converts_member_bodies_not_just_listing(tmp_path,monkeypatch):
     text=result.output_path.read_text()
     assert 'folder/a.txt'in text and 'Synthetic member content'in text
     assert result.quality_score==1.0
+    assert not list((tmp_path/'output/members').glob('member-*.txt'))
+    # A subsequent invocation re-extracts the input and reuses the checkpoint.
+    again=parse_with_archive(source,tmp_path/'output',settings=SimpleNamespace())
+    assert again.output_path.read_text()==text
 
 
 @pytest.mark.parametrize('name',['../outside.txt','/absolute.txt','C:/absolute.txt','a/'*11+'file.txt'])
@@ -34,6 +38,30 @@ def test_unsupported_member_does_not_become_successful_listing(tmp_path):
     with zipfile.ZipFile(source,'w')as out:out.writestr('synthetic.mp4',b'synthetic-video')
     with pytest.raises(RuntimeError,match='archive_entry_unsupported'):
         parse_with_archive(source,tmp_path/'output',settings=SimpleNamespace())
+
+
+def test_sync_metadata_does_not_block_real_archive_documents(tmp_path, monkeypatch):
+    source = tmp_path / 'synthetic.zip'
+    with zipfile.ZipFile(source, 'w') as out:
+        out.writestr('folder/.WeDrive', b'synthetic sync state')
+        out.writestr('folder/content.txt', 'Synthetic business content')
+    def parse(path, settings, **kwargs):
+        product = kwargs['output_dir'] / 'document.md'
+        product.parent.mkdir(parents=True)
+        product.write_text(path.read_text(encoding='utf8'), encoding='utf8')
+        return ParseResult(product, 'markitdown', 'synthetic', 1.0)
+    monkeypatch.setattr('oa_knowledge.parsers.router.parse_file', parse)
+    result = parse_with_archive(source, tmp_path/'output', settings=SimpleNamespace())
+    assert 'Synthetic business content' in result.output_path.read_text(encoding='utf8')
+    assert '.WeDrive' not in result.output_path.read_text(encoding='utf8')
+
+
+def test_metadata_only_archive_is_not_complete(tmp_path):
+    source = tmp_path / 'synthetic.zip'
+    with zipfile.ZipFile(source, 'w') as out:
+        out.writestr('.WeDrive', b'synthetic sync state')
+    with pytest.raises(RuntimeError, match='archive_has_no_convertible_members'):
+        parse_with_archive(source, tmp_path/'output', settings=SimpleNamespace())
 
 
 def test_archive_depth_failure_enters_review_queue(tmp_path):

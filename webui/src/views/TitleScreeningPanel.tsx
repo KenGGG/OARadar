@@ -1,5 +1,6 @@
+import { api, postApi } from "../lib/api"
 import { useEffect, useState } from "react"
-import { api, postApi } from "../App"
+
 
 type Row = { id: number; title: string; item_id: string; action: string; label: string; rule_id: string;
   reason: string; folder: string; organizations: string[]; organization_basis: string[];
@@ -10,7 +11,7 @@ type Evidence = { evidence: { body: string; attachment_names: string[]; warning:
   history: {id: number; action: string; reason: string; at: string}[] }
 type Job = { id: number; status: string; current: number; total: number; pause_requested: boolean }
 
-export function TitleScreeningPanel({ refresh, onSelect }: { refresh: () => Promise<void>; onSelect: (id: number) => void }) {
+export function TitleScreeningPanel({ refresh, onSelect, onSettings, initiallyExpanded = false }: { refresh: () => Promise<void>; onSelect: (id: number) => void; initiallyExpanded?: boolean; onSettings: () => void }) {
   const [state, setState] = useState<State | null>(null)
   const [category, setCategory] = useState("")
   const [filter, setFilter] = useState("")
@@ -42,7 +43,7 @@ export function TitleScreeningPanel({ refresh, onSelect }: { refresh: () => Prom
     const params = new URLSearchParams({ page: String(page), query: search })
     if (category) params.set("category", category)
     if (filter) params.set("action", filter)
-    void api<State>(`/api/title-screening?${params}`).then(result => { if (live) setState(result) })
+    void api<State>(`/api/title-screening?${params}`).then(result => { if (live) { setState(result); setError("") } })
       .catch(reason => { if (live) setError(String(reason)) })
     return () => { live = false }
   }, [page, filter, category, search, revision])
@@ -52,8 +53,15 @@ export function TitleScreeningPanel({ refresh, onSelect }: { refresh: () => Prom
     catch (reason) { setError(String(reason)) }
     finally { setBusy(false) }
   }
-  if (!state?.plan) return null
-  return <details className="screening-panel">
+  if (!state?.plan) return <section className="simple-card" aria-labelledby="screening-status-title">
+    <header><strong id="screening-status-title">筛选方案</strong></header>
+    <div className="simple-card-body">
+      {error ? <><p role="alert">{error}</p><button onClick={() => setRevision(value => value + 1)}>重试读取</button></>
+        : !state ? <p role="status">正在读取筛选方案…</p>
+        : <><p>尚未生成筛选方案。可在系统设置的已办归档中维护规则并预演。</p><button onClick={onSettings}>前往系统设置</button></>}
+    </div>
+  </section>
+  return <details className="screening-panel" open={initiallyExpanded}>
     <summary>下载筛选与归档建议 · {state.plan.active ? "已启用" : "待启用"} · 排除 {state.counts.skip || 0} / 保留 {state.counts.download || 0} / 待复核 {state.counts.review || 0}</summary>
     <p className="collection-note">规则版本：{state.plan.version}。{state.plan.mode === "exclude_first" ? "六组排除规则依次匹配，命中即排除，其余默认下载；不使用保留词保护，也不自动安排正文复核。" : "待复核默认继续下载；本方案接管已办清单的旧标题黑名单。"}机构与路径独立判断，确认前不移动原件、不发布正式归档。</p>
     {state.classification_version && <p className="collection-note">五类分类版本：{state.classification_version} · {Object.entries(state.category_counts || {}).map(([key, count]) => `${({SELF:"本公司", GROUP:"集团及成员", EXTERNAL:"外部来文", PUBLICATION:"刊物与学习", UNKNOWN:"待确认", EXCLUDED:"排除", MANUAL:"人工分类"} as Record<string,string>)[key] || key} ${count}`).join("；")}</p>}

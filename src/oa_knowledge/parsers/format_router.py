@@ -92,7 +92,7 @@ def _zip_office_type(path: Path) -> ActualFileType | None:
     except (OSError, zipfile.BadZipFile):
         return None
     if "[Content_Types].xml" not in names:
-        return None
+        return 'ofd' if 'OFD.xml' in names else None
     if any(name.startswith("word/") for name in names):
         return "docx"
     if any(name.startswith("xl/") for name in names):

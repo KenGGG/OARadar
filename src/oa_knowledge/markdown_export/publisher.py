@@ -15,6 +15,11 @@ class PublicationError(ValueError):
     pass
 
 
+def _direct_child(path: Path, parent: Path) -> None:
+    if path.resolve().parent != parent.resolve():
+        raise PublicationError('publication path escapes expected directory')
+
+
 IMAGE_LINK = re.compile(r"!\[[^]]*\]\(([^)]+)\)")
 SAFE_INLINE_IMAGE = re.compile(r"^data:image/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=.,_-]*$", re.IGNORECASE)
 
@@ -49,11 +54,11 @@ def publish_markdown(destination: Path, content: str, expected_sha256: str, asse
     """Validate in staging, then replace only this source's Markdown/assets."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     _validate(content, destination, expected_sha256, assets_dir)
-    stage_root = Path(tempfile.mkdtemp(prefix=".oaradar-md-", dir=destination.parent))
+    stage_root = Path(tempfile.mkdtemp(prefix=".md-", dir=destination.parent))
     # Staging adds a directory level. Repeating a long attachment name here
     # can exceed Windows' path limit even when the final path fits.
-    staged_md = stage_root / "document.md"
-    staged_assets = stage_root / "assets"
+    staged_md = stage_root / "m"
+    staged_assets = stage_root / "a"
     try:
         if os.name == "nt":
             # tempfile creates a private Windows ACL. Assets renamed out of
@@ -74,18 +79,26 @@ def publish_markdown(destination: Path, content: str, expected_sha256: str, asse
         if assets_dir and assets_dir.exists():
             shutil.copytree(assets_dir, staged_assets)
         final_assets = destination.with_name(destination.name.removesuffix(".md") + ".assets")
-        backup_assets = stage_root / ".previous-assets"
+        backup_assets = stage_root / "b"
         if final_assets.exists():
+            _direct_child(final_assets, destination.parent)
+            _direct_child(backup_assets, stage_root)
             final_assets.rename(backup_assets)
         try:
             if staged_assets.exists():
+                _direct_child(staged_assets, stage_root)
+                _direct_child(final_assets, destination.parent)
                 staged_assets.rename(final_assets)
             os.replace(staged_md, destination)
         except Exception:
             if final_assets.exists():
+                _direct_child(final_assets, destination.parent)
                 shutil.rmtree(final_assets)
             if backup_assets.exists():
+                _direct_child(backup_assets, stage_root)
+                _direct_child(final_assets, destination.parent)
                 backup_assets.rename(final_assets)
             raise
     finally:
+        _direct_child(stage_root, destination.parent)
         shutil.rmtree(stage_root, ignore_errors=True)

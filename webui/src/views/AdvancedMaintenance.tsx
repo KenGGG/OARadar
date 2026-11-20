@@ -1,3 +1,4 @@
+import { api, postApi, csrf } from "../lib/api"
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
   Bell, ChevronRight, CircleAlert, Database, Gauge, HardDrive, ListChecks, RefreshCw,
@@ -8,9 +9,7 @@ import type {
   SourceReview, GovernanceRun, GovernanceStorage, IntegrityAudit, ArchiveMigration,
   ScheduleData, MaintenanceData, ServiceStatus, JobStatus,
 } from "../App"
-import {
-  api, postApi, csrf, time, size, Badge, Metric, Info, Progress, SearchBox, ServiceCard, SERVICE_TITLES,
-} from "../App"
+import { time, size, Badge, Metric, Info, Progress, SearchBox, ServiceCard, SERVICE_TITLES } from "../App"
 
 // ---------------------------------------------------------------------------
 // 状态中文化（与既有 WebUI 一致，仅高级维护使用）

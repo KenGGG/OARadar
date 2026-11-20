@@ -1,3 +1,4 @@
+import { api, postApi, patchApi, putApi, deleteApi } from "../lib/api"
 import { useEffect, useRef, useState } from "react"
 import {
   Archive, Bell, BookOpen, BrainCircuit, Pencil, Save, Trash2, X,
@@ -5,14 +6,13 @@ import {
 import type { SettingsData } from "../App"
 import { ArchiveClassificationSettings } from "./ArchiveClassificationSettings"
 import { TitleRuleSettings } from "./TitleRuleSettings"
-import {
-  api, postApi, patchApi, putApi, deleteApi, Field, NumberField, Toggle, SecretState,
-} from "../App"
+import { ServiceHealthPanel } from "./ServiceHealthPanel"
+import { Field, NumberField, Toggle, SecretState } from "../App"
 
 type TitleExclusionPolicy = { id: number; pattern: string; action: string; scope: string; enabled: boolean; updated_at: string | null }
 
 function editableSettings(value: SettingsData) {
-  return JSON.stringify([value.summary_model, value.feishu, value.data_cleanup, value.markdown])
+  return JSON.stringify([value.summary_model, value.feishu, value.data_cleanup, value.markdown, value.pending_proxy])
 }
 
 export function SimpleSettingsView({ initial, onDirtyChange }: {
@@ -32,7 +32,8 @@ export function SimpleSettingsView({ initial, onDirtyChange }: {
   const [baseline, setBaseline] = useState(() => editableSettings(initial))
   const [restartRequired, setRestartRequired] = useState(!!initial.restart_required)
   const [policyError, setPolicyError] = useState("")
-  const dirty = archiveDirty || ruleDirty || editableSettings(form) !== baseline || !!titleKeywords.trim()
+  const commonDirty = editableSettings(form) !== baseline
+  const dirty = archiveDirty || ruleDirty || commonDirty || !!titleKeywords.trim()
     || (editingId !== null && editingPattern !== policies.find(policy => policy.id === editingId)?.pattern)
   const dirtyRef = useRef(dirty)
   dirtyRef.current = dirty
@@ -102,6 +103,7 @@ export function SimpleSettingsView({ initial, onDirtyChange }: {
   const save = async () => {
     setSaving(true); setMessage("")
     const payload = {
+      ...(form.pending_proxy ? { pending_proxy: { enabled: form.pending_proxy.enabled, base_url: form.pending_proxy.base_url, model: form.pending_proxy.model, api_key_env: form.pending_proxy.api_key_env, timeout_seconds: form.pending_proxy.timeout_seconds, max_tokens: form.pending_proxy.max_tokens, context_window: form.pending_proxy.context_window } } : {}),
       llm: {
         enabled: form.summary_model.enabled, active_provider: form.summary_model.active_provider,
         ollama_base_url: form.summary_model.ollama_base_url, ollama_model: form.summary_model.ollama_model,
@@ -133,19 +135,30 @@ export function SimpleSettingsView({ initial, onDirtyChange }: {
   return <section className="settings-stack settings-page">
     <header className="settings-page-header">
       <div><h2>系统设置</h2><p>调整本地处理与通知设置；下载筛选规则在下方预演并单独保存。</p></div>
-      <button className="button-primary" onClick={() => void save()} disabled={saving}><Save size={16}/>{saving ? "保存中" : "保存通用设置"}</button>
+      <button className="button-primary" onClick={() => void save()} disabled={saving || !commonDirty}><Save size={16}/>{saving ? "保存中" : "保存通用设置"}</button>
     </header>
     {message && <div className="settings-message settings-page-message" role="status">{message}</div>}
 
     {dirty && <p className="settings-help" role="status">有未保存的修改。</p>}
     {restartRequired && <p className="notice">配置已保存，等待重启服务后生效。</p>}
+    <nav className="settings-jump" aria-label="设置分区">
+      {[["settings-notifications", "通知与摘要"], ["settings-archive", "筛选与分类"], ["settings-markdown", "输出设置"], ["settings-runtime", "后台服务"]].map(([id, label]) => <button key={id} onClick={() => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" })}>{label}</button>)}
+    </nav>
+    <div className="settings-effective">当前待办摘要：<strong>{form.pending_proxy?.enabled ? `专用代理 · ${form.pending_proxy.model}` : form.summary_model.enabled ? `本地模型 · ${form.summary_model.ollama_model}` : "规则摘要"}</strong>{dirty && <span>（包含未保存修改）</span>}</div>
     <fieldset className="settings-layout" disabled={saving} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-    <div className="settings-panel settings-panel-monitor"><header className="settings-panel-header"><span><Bell size={18}/></span><div><h2>待办摘要与飞书</h2><p>控制摘要生成与通知；飞书开关不影响待办扫描。</p></div></header>
+    <div id="settings-notifications" className="settings-panel settings-panel-monitor"><header className="settings-panel-header"><span><Bell size={18}/></span><div><h2>待办摘要与飞书</h2><p>控制摘要生成与通知；飞书开关不影响待办扫描。</p></div></header>
       <div className="settings-sub settings-sub-card"><h3>摘要与通知开关</h3>
         <Toggle label="启用飞书通知" checked={form.feishu.enabled} change={v => toggle("feishu", "enabled", v)}/>
-        <Toggle label="启用智能摘要" checked={form.summary_model.enabled} change={v => toggle("summary_model", "enabled", v)}/>
+        <Toggle label="启用本地模型摘要" checked={form.summary_model.enabled} change={v => toggle("summary_model", "enabled", v)}/>
       </div>
       <div className="settings-sub settings-sub-card"><h3>摘要模型</h3>
+        {form.pending_proxy && <details className="provider-config"><summary>配置待办代理</summary><div className="settings-sub-card"><h3>待办专用代理</h3><p>启用后优先发送待办证据到此代理；失败重试耗尽后使用规则兜底。附件解析和来源分类保持本地处理。</p>
+          <Toggle label="授权使用待办代理" checked={form.pending_proxy.enabled} change={enabled => setForm(value => ({ ...value, pending_proxy: { ...value.pending_proxy!, enabled } }))}/>
+          <Field label="代理 API 地址" value={form.pending_proxy.base_url} change={base_url => setForm(value => ({ ...value, pending_proxy: { ...value.pending_proxy!, base_url } }))}/>
+          <Field label="代理模型" value={form.pending_proxy.model} change={model => setForm(value => ({ ...value, pending_proxy: { ...value.pending_proxy!, model } }))}/>
+          <SecretState label="代理密钥（本机环境变量）" configured={!!form.pending_proxy.api_key_configured}/>
+        </div></details>}
+        <details className="provider-config"><summary>本地模型连接与参数</summary>
         <div className="field-pair">
           <Field label="API 地址" value={form.summary_model.ollama_base_url} change={v => toggle("summary_model", "ollama_base_url", v)}/>
           <Field label="模型" value={form.summary_model.ollama_model} change={v => toggle("summary_model", "ollama_model", v)}/>
@@ -156,6 +169,7 @@ export function SimpleSettingsView({ initial, onDirtyChange }: {
           <NumberField label="温度" value={form.summary_model.temperature} step="0.1" change={v => toggle("summary_model", "temperature", v)}/>
           <NumberField label="最大并发" value={form.summary_model.max_concurrency} change={v => toggle("summary_model", "max_concurrency", v)}/>
         </div></details>
+        </details>
         <SecretState label={form.feishu.webhook_env || "FEISHU_WEBHOOK"} configured={!!form.feishu.webhook_configured}/>
         <SecretState label={form.feishu.secret_env || "FEISHU_SECRET"} configured={!!form.feishu.secret_configured}/>
       </div>
@@ -172,13 +186,15 @@ export function SimpleSettingsView({ initial, onDirtyChange }: {
           <NumberField label="清理延迟（小时）" value={form.data_cleanup.cleanup_delay_hours} change={v => toggle("data_cleanup", "cleanup_delay_hours", v)}/>
           <NumberField label="失败数据保留天数" value={form.data_cleanup.failed_retention_days} change={v => toggle("data_cleanup", "failed_retention_days", v)}/>
         </div>
+        <details className="provider-config"><summary>内容保留选项</summary>
         <Toggle label="保留摘要正文" checked={form.data_cleanup.keep_summary_body} change={v => toggle("data_cleanup", "keep_summary_body", v)}/>
         <Toggle label="保留页面快照" checked={form.data_cleanup.keep_page_snapshot} change={v => toggle("data_cleanup", "keep_page_snapshot", v)}/>
         <Toggle label="保留临时附件" checked={form.data_cleanup.keep_temp_attachments} change={v => toggle("data_cleanup", "keep_temp_attachments", v)}/>
+        </details>
       </div>
     </div>
 
-    <div className="settings-panel settings-panel-archive"><header className="settings-panel-header"><span><Archive size={18}/></span><div><h2>已办归档</h2><p>附件保留规则与标题排除关键词。</p></div></header>
+    <div id="settings-archive" className="settings-panel settings-panel-archive"><header className="settings-panel-header"><span><Archive size={18}/></span><div><h2>已办归档</h2><p>附件保留规则与标题排除关键词。</p></div></header>
       <div className="detail-grid settings-status-grid">
         <div className="info"><span>已办监控</span><strong>{initial.done_archive.enabled ? "已启用" : "未启用"}</strong></div>
         <div className="info"><span>永久归档根目录</span><strong>{initial.done_archive.archive_dir}</strong></div>
@@ -204,18 +220,20 @@ export function SimpleSettingsView({ initial, onDirtyChange }: {
       </div>}
     </div>
 
-    <div className="settings-panel"><header className="settings-panel-header"><span><BookOpen size={18}/></span><div><h2>Source Markdown 生成</h2><p>原件转换与发布目录设置。</p></div></header>
+    <div id="settings-markdown" className="settings-panel"><header className="settings-panel-header"><span><BookOpen size={18}/></span><div><h2>Source Markdown 生成</h2><p>原件转换与发布目录设置。</p></div></header>
       <div className="settings-sub settings-sub-card">
         <Toggle label="启用 Source Markdown 生成" checked={form.markdown.enabled} change={v => toggle("markdown", "enabled", v)}/>
+        <details className="provider-config"><summary>输出目录与发布选项</summary>
         <Field label="中间输出目录" value={String(form.markdown.source_markdown_dir ?? "")} change={v => toggle("markdown", "source_markdown_dir", v)}/>
         <Field label="Workspace 根目录" value={String(form.markdown.workspace_root ?? "")} change={v => toggle("markdown", "workspace_root", v)}/>
         <Toggle label="保持来源目录结构" checked={!!form.markdown.preserve_source_tree} change={v => toggle("markdown", "preserve_source_tree", v)}/>
         <Toggle label="写入 YAML frontmatter" checked={!!form.markdown.write_frontmatter} change={v => toggle("markdown", "write_frontmatter", v)}/>
         <Toggle label="原子发布" checked={!!form.markdown.atomic_publish} change={v => toggle("markdown", "atomic_publish", v)}/>
+        </details>
       </div>
     </div>
 
-    <div className="settings-panel"><header className="settings-panel-header"><span><BrainCircuit size={18}/></span><div><h2>知识归档发布</h2><p>当前工作区与发布能力状态。</p></div></header>
+    <details className="settings-panel"><summary className="settings-panel-header"><span><BrainCircuit size={18}/></span><div><h2>输出目录状态</h2><p>按需查看工作区路径与发布能力。</p></div></summary>
       <div className="detail-grid settings-status-grid">
         <div className="info"><span>知识工作区根目录</span><strong>{initial.llm_wiki.workspace_root}</strong></div>
         <div className="info"><span>Source Markdown 目录</span><strong>{initial.llm_wiki.source_dir}</strong></div>
@@ -224,12 +242,13 @@ export function SimpleSettingsView({ initial, onDirtyChange }: {
         <div className="info"><span>写入元数据头</span><strong>{initial.llm_wiki.write_frontmatter ? "是" : "否"}</strong></div>
         <div className="info"><span>原子发布</span><strong>{initial.llm_wiki.atomic_publish ? "是" : "否"}</strong></div>
       </div>
-    </div>
+    </details>
     </fieldset>
 
-    <div className="settings-page-footer">
-      <span>设置保存后需重启服务生效；标题排除关键词单独保存后即生效。</span>
+    <div id="settings-runtime"><ServiceHealthPanel/></div>
+    {commonDirty && <div className="settings-page-footer">
+      <span>通用设置有未保存修改；筛选与分类规则请在对应区域单独保存。</span>
       <button className="button-primary" onClick={() => void save()} disabled={saving}><Save size={16}/>{saving ? "保存中" : "保存设置"}</button>
-    </div>
+    </div>}
   </section>
 }

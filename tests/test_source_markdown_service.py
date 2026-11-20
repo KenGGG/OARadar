@@ -173,6 +173,21 @@ def test_default_delivery_reuses_valid_artifact_from_another_engine(tmp_path: Pa
         assert session.get(ParseJob, job_id).status == "completed"
 
 
+def test_republish_restores_missing_delivered_image(tmp_path: Path) -> None:
+    settings, engine, source_id, product = _seed(tmp_path)
+    product.write_text("Synthetic ![example](figure.png)", encoding="utf8")
+    (product.parent / "figure.png").write_bytes(b"synthetic image bytes")
+    with Session(engine) as session:
+        session.query(ParseArtifact).one().product_sha256 = hashlib.sha256(product.read_bytes()).hexdigest()
+        record = publish_active_artifact(session, settings, source_id)
+        session.commit()
+        image = settings.workspace_root / record.assets_relpath / "figure.png"
+        image.unlink()
+        publish_active_artifact(session, settings, source_id)
+        assert image.read_bytes() == b"synthetic image bytes"
+    engine.dispose()
+
+
 def test_missing_parser_images_are_not_reported_as_success(tmp_path: Path) -> None:
     settings, engine, source_id, artifact_path = _seed(tmp_path)
     artifact_path.write_text('Synthetic body ![](StrangeNoGraphicData)', encoding='utf-8')
@@ -182,7 +197,7 @@ def test_missing_parser_images_are_not_reported_as_success(tmp_path: Path) -> No
         session.commit()
         record = publish_active_artifact(session, settings, source_id)
         session.commit()
-        body = (settings.markdown_root / record.markdown_relpath).read_text()
+        body = (settings.markdown_root / record.markdown_relpath).read_text(encoding='utf-8')
         assert 'parse_status: failed' in body
         assert 'MISSING_IMAGE_ASSET' in body
         assert record.status == 'failed'

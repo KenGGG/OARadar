@@ -1,6 +1,8 @@
+import { ManagementFilters } from "../components/ManagementFilters"
+import { api, postApi } from "../lib/api"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { Search, X } from "lucide-react"
-import { api, postApi, time } from "../App"
+import { time } from "../App"
 import type { PendingDetail } from "../App"
 
 export type PendingRow = {
@@ -56,7 +58,7 @@ function PendingDrawer({ id, close, refresh }: { id: number; close: () => void; 
   useEffect(() => {
     mounted.current = true
     void loadDetail()
-    const timer = window.setInterval(() => void loadDetail(), 5000)
+    const timer = window.setInterval(() => { if (!document.hidden) void loadDetail() }, 5000)
     return () => { mounted.current = false; request.current++; window.clearInterval(timer) }
   }, [loadDetail])
   useEffect(() => {
@@ -67,7 +69,7 @@ function PendingDrawer({ id, close, refresh }: { id: number; close: () => void; 
     function onKey(event: KeyboardEvent) {
       if (event.key === "Escape") { event.preventDefault(); closeRef.current(); return }
       if (event.key !== "Tab") return
-      const controls = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), [tabindex="0"]') || [])
+      const controls = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex="0"]') || []).filter(control => control.getClientRects().length > 0)
       const first = controls[0], last = controls[controls.length - 1]
       if (!first) { event.preventDefault(); return }
       if (event.shiftKey && (document.activeElement === first || document.activeElement === dialogRef.current)) {
@@ -135,7 +137,8 @@ function PendingDrawer({ id, close, refresh }: { id: number; close: () => void; 
   </div>
 }
 
-export function PendingView({ rows, total, page, pageSize = 50, setPage, query, setQuery, filter, setFilter, selectedId, onSelect, refresh }: {
+export function PendingView({ rows, total, page, pageSize = 50, setPage, query, setQuery, filter, setFilter, selectedId, onSelect, refresh, resultsPending = false }: {
+  resultsPending?: boolean
   rows: PendingRow[]; total: number; page: number; pageSize?: number; setPage: (page: number) => void
   query: string; setQuery: (query: string) => void; filter: string; setFilter: (filter: string) => void
   selectedId: number | null; onSelect: (id: number | null) => void; refresh: () => Promise<void>
@@ -144,11 +147,14 @@ export function PendingView({ rows, total, page, pageSize = 50, setPage, query, 
   return <section>
     <div className="section-toolbar"><div><h2>待办通知</h2><p>查看待办摘要、飞书投递与本地清理进度。点击事项查看详情。</p></div><span>共 {total} 条</span></div>
     <div className="filter-row"><label className="search"><Search size={17}/><input aria-label="搜索待办" value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索标题、发起人或节点"/></label><select aria-label="待办状态筛选" value={filter} onChange={e => setFilter(e.target.value)}>{FILTERS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></div>
+    <ManagementFilters resultsPending={resultsPending} choices={[["", "全部"], ["feishu_unknown", "投递待核对"], ["feishu_failed", "投递失败"], ["awaiting_cleanup", "待清理"]]} filter={filter} onFilter={setFilter} total={total} query={query} onClear={() => { setQuery(""); setFilter("") }}/>
+    {!resultsPending && <>
     <div className="table-wrap"><table><thead><tr><th className="title-col">事项</th><th>当前节点</th><th>摘要</th><th>飞书</th><th>清理</th><th>最近发现</th></tr></thead><tbody>
       {rows.map(row => { const cleaned = row.cleanup_status === "cleaned" || row.occurrence_status === "cleaned"; return <tr key={row.id} tabIndex={0} onClick={() => onSelect(row.id)} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect(row.id) } }} aria-label={`查看${cleaned ? "已清理待办" : row.title || "待办"}详情`}><td className="title-cell"><strong>{cleaned ? "已清理待办" : row.title || "无标题待办"}</strong><small>{cleaned ? `记录 #${row.id}` : row.sender || "-"}</small></td><td>{cleaned ? "-" : row.current_node || "-"}</td><td><Status value={row.summary_status}/></td><td><Status value={row.feishu_status}/></td><td><Status value={row.cleanup_status}/></td><td>{time(row.last_seen_at || row.received_at)}</td></tr> })}
       {!rows.length && <tr><td colSpan={6} className="empty">没有符合条件的待办</td></tr>}
     </tbody></table></div>
     <div className="pagination"><span>第 {page} / {pages} 页</span><button disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</button><button disabled={page >= pages} onClick={() => setPage(page + 1)}>下一页</button></div>
+    </>}
     {selectedId !== null && <PendingDrawer key={selectedId} id={selectedId} close={() => onSelect(null)} refresh={refresh}/>}
   </section>
 }

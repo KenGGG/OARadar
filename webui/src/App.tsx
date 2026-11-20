@@ -1,6 +1,8 @@
+import { api, postApi } from "./lib/api"
+import { pollDelay } from "./lib/polling"
 import { useCallback, useEffect, useRef, useState } from "react"
 import {
-  Bell, BookOpen, CircleAlert, FileText, LayoutDashboard, Menu, RefreshCw, Settings as SettingsIcon, ShieldCheck, X,
+  Activity, ArrowLeft, Bell, BookOpen, Download, ListFilter, Search, CircleAlert, FileText, LayoutDashboard, Menu, RefreshCw, Settings as SettingsIcon, ShieldCheck, X,
 } from "lucide-react"
 import { Progress } from "./components/ui/progress"
 import type { SimpleDoneFilter, SimpleDoneItem, SimpleDonePage, SimpleStatusResponse } from "./types/simple-status"
@@ -10,8 +12,12 @@ import { SimpleSettingsView } from "./views/SimpleSettingsView"
 import { PendingView, type PendingRow } from "./views/PendingView"
 import { MarkdownView, type MarkdownItem } from "./views/MarkdownView"
 
-// Three workflows share one local console.
-type View = "overview" | "pending" | "done" | "markdown" | "settings"
+import { DoneCollectionPanel } from "./views/DoneCollectionPanel"
+import { TitleScreeningPanel } from "./views/TitleScreeningPanel"
+import { KnowledgeSearchView } from "./views/KnowledgeSearchView"
+import { TaskHistory } from "./views/TaskHistory"
+
+type View = "overview" | "collection" | "tasks" | "screening" | "pending" | "done" | "markdown" | "search" | "settings"
 
 // ---- 共享类型（供高级维护与设置视图复用，不删除既有能力） ----
 
@@ -61,6 +67,7 @@ type SourceReview = {
   status: string; created_at: string | null
 }
 type SettingsData = {
+  pending_proxy?: { enabled: boolean; base_url: string; model: string; api_key_env: string; api_key_configured?: boolean; timeout_seconds: number; max_tokens: number; context_window: number }
   restart_required?: boolean
   pending_monitor: { feishu_enabled: boolean; llm_enabled: boolean }
   summary_model: Record<string, any>
@@ -138,69 +145,19 @@ type ArchiveMigration = {
 }
 
 const NAV = [
-  { id: "overview" as View, label: "总览", icon: LayoutDashboard },
-  { id: "pending" as View, label: "待办通知", icon: Bell },
-  { id: "done" as View, label: "已办资料", icon: BookOpen },
-  { id: "markdown" as View, label: "Markdown 输出", icon: FileText },
-  { id: "settings" as View, label: "系统设置", icon: SettingsIcon },
-]
+  { id: "overview", group: "工作台", label: "工作台", icon: LayoutDashboard, description: "查看各环节进度，优先处理阻塞和异常" },
+  { id: "collection", group: "采集与处理", label: "OA 采集", icon: Download, description: "检查 OA 会话，同步已办清单并下载原件" },
+  { id: "tasks", group: "采集与处理", label: "任务监控", icon: Activity, description: "查看同步、核验、转换进度与运行记录" },
+  { id: "screening", group: "采集与处理", label: "附件筛选", icon: ListFilter, description: "复核标题筛选结果和附件下载范围" },
+  { id: "markdown", group: "采集与处理", label: "解析与来源", icon: FileText, description: "查看解析和交付结果，复核来源分类并处理异常" },
+  { id: "search", group: "资料与通知", label: "知识检索", icon: Search, description: "查询本地已交付文档，按来源和标签缩小范围" },
+  { id: "done", group: "资料与通知", label: "已办原件", icon: BookOpen, description: "查阅归档原件、下载状态和对应文档" },
+  { id: "pending", group: "资料与通知", label: "待办通知", icon: Bell, description: "查看摘要与投递结果，处理失败或待核对的通知" },
+  { id: "settings", group: "系统", label: "系统设置", icon: SettingsIcon, description: "管理本地处理规则、通知、输出目录和服务" },
+] as const
+const CORE_VIEWS: View[] = ["overview", "collection", "markdown", "search"]
 
-async function api<T>(path: string): Promise<T> {
-  const response = await fetch(path, { headers: { Accept: "application/json" } })
-  const text = await response.text()
-  if (!response.ok) throw new Error(`请求失败 (${response.status})`)
-  try { return JSON.parse(text) as T } catch {
-    if (text.trimStart().startsWith("<")) {
-      throw new Error("后端返回了网页而非接口数据，可能是后端版本未更新，请重启 oaradar-web 服务后重试")
-    }
-    throw new Error("服务返回了非 JSON 内容，请刷新服务")
-  }
-}
-const csrf = () => document.cookie.split("; ").find(row => row.startsWith("oa_csrf="))?.split("=")[1] || ""
-async function postApi<T>(path: string, body?: unknown): Promise<T> {
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "x-csrf-token": csrf(), ...(body ? { "Content-Type": "application/json" } : {}) },
-    body: body ? JSON.stringify(body) : undefined,
-  })
-  const text = await response.text()
-  if (!response.ok) {
-    let detail = text
-    try { const parsed = JSON.parse(text); detail = typeof parsed.detail === "string" ? parsed.detail : `操作失败 (${response.status})` } catch { /* plain text fallback */ }
-    throw new Error(detail || `操作失败 (${response.status})`)
-  }
-  try { return JSON.parse(text) as T } catch { return undefined as unknown as T }
-}
-async function patchApi<T>(path: string, body: unknown): Promise<T> {
-  const response = await fetch(path, { method: "PATCH", headers: { "x-csrf-token": csrf(), "Content-Type": "application/json" }, body: JSON.stringify(body) })
-  const data = await response.json()
-  if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : `保存失败 (${response.status})`)
-  return data as T
-}
-async function putApi<T>(path: string, body: unknown): Promise<T> {
-  const response = await fetch(path, {
-    method: "PUT",
-    headers: { "x-csrf-token": csrf(), "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  })
-  const text = await response.text()
-  if (!response.ok) {
-    let detail = text
-    try { const parsed = JSON.parse(text); detail = typeof parsed.detail === "string" ? parsed.detail : `操作失败 (${response.status})` } catch { /* plain text fallback */ }
-    throw new Error(detail || `操作失败 (${response.status})`)
-  }
-  try { return JSON.parse(text) as T } catch { return undefined as unknown as T }
-}
-async function deleteApi<T>(path: string): Promise<T> {
-  const response = await fetch(path, { method: "DELETE", headers: { "x-csrf-token": csrf() } })
-  const text = await response.text()
-  if (!response.ok) {
-    let detail = text
-    try { const parsed = JSON.parse(text); detail = typeof parsed.detail === "string" ? parsed.detail : `操作失败 (${response.status})` } catch { /* plain text fallback */ }
-    throw new Error(detail || `操作失败 (${response.status})`)
-  }
-  try { return JSON.parse(text) as T } catch { return undefined as unknown as T }
-}
+export { api, postApi, patchApi, putApi, deleteApi, csrf } from "./lib/api"
 const time = (value: string | null) => value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "-"
 const size = (value: number | null) => value == null ? "-" : value < 1024 * 1024 ? `${(value / 1024).toFixed(1)} KB` : value < 1024 ** 3 ? `${(value / 1024 / 1024).toFixed(1)} MB` : `${(value / 1024 ** 3).toFixed(2)} GB`
 
@@ -246,7 +203,7 @@ const SERVICE_TITLES: Record<string, string> = {
 
 // 供高级维护视图复用（不删除既有能力，仅折叠到高级维护）。
 export {
-  api, postApi, patchApi, putApi, deleteApi, csrf, time, size,
+  time, size,
   Badge, Metric, Info, Progress, SearchBox, Field, NumberField, Toggle, SecretState, ServiceCard,
   SERVICE_TITLES,
 }
@@ -272,16 +229,87 @@ function routeHash(route: Route) {
   return `#${params}`
 }
 
+function requestView(view: View): View {
+  // Both dashboards render the same status snapshot.
+  return view === "tasks" ? "overview" : view
+}
+
+type WorkflowOrigin = { position: number; view: View }
+type WorkflowHistory = { position: number; origin?: WorkflowOrigin }
+
+function readWorkflowHistory(): WorkflowHistory {
+  return window.history.state?.oaradar ?? { position: 0 }
+}
+
 export function App() {
   const [route, setRoute] = useState<Route>(readRoute)
   const { view, page, query, filter, selected } = route
-  const routeRef = useRef(route); routeRef.current = route
+  const routeRef = useRef(route)
+  const [entry, setEntry] = useState(readWorkflowHistory)
+  const entryRef = useRef(entry)
+  const originFocus = useRef(new Map<number, HTMLElement>())
+  const restoringFocus = useRef(false)
+  const heading = useRef<HTMLHeadingElement>(null)
+  const [searchVisited, setSearchVisited] = useState(view === "search")
+  const origin = entry.origin
+  const returnLabel = origin ? `返回${NAV.find(item => item.id === origin.view)?.label ?? "上一步"}` : undefined
+  const returnToOrigin = origin ? () => {
+    if (dirty.current && !window.confirm("设置尚未保存，是否离开？")) return
+    dirty.current = false
+    window.history.go(origin.position - entry.position)
+  } : undefined
+  useEffect(() => {
+    if (view === "search") setSearchVisited(true)
+  }, [view])
   const dirty = useRef(false)
   const onDirtyChange = useCallback((value: boolean) => { dirty.current = value }, [])
   const [mobileNav, setMobileNav] = useState(false)
+  useEffect(() => {
+    if (!mobileNav) return
+    const previous = document.activeElement as HTMLElement | null
+    const overflow = document.body.style.overflow
+    document.body.style.overflow = "hidden"
+    const sidebar = document.getElementById("primary-sidebar")
+    sidebar?.querySelector<HTMLButtonElement>("button")?.focus()
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape") { event.preventDefault(); setMobileNav(false) }
+      if (event.key === "Tab") {
+        const buttons = Array.from(sidebar?.querySelectorAll<HTMLElement>("button, summary") || []).filter(control => control.getClientRects().length > 0)
+        const first = buttons[0], last = buttons[buttons.length - 1]
+        if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
+        else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
+      }
+    }
+    document.addEventListener("keydown", key)
+    return () => { document.body.style.overflow = overflow; document.removeEventListener("keydown", key); previous?.focus() }
+  }, [mobileNav])
   const [loading, setLoading] = useState(false)
-  const [loadedView, setLoadedView] = useState<View | null>(null)
+  const [loadedRoute, setLoadedRoute] = useState("")
+  const dataView = requestView(view)
+  const managesOwnData = view === "collection" || view === "screening" || view === "search"
+  const requestKey = routeHash({ view: dataView, page, query, filter, selected: null })
+  const ready = loadedRoute === requestKey
+  useEffect(() => {
+    if (!ready || !restoringFocus.current) return
+    restoringFocus.current = false
+    const trigger = originFocus.current.get(entry.position)
+    originFocus.current.delete(entry.position)
+    if (trigger?.isConnected) trigger.focus()
+    else if (selected === null) heading.current?.focus()
+  }, [ready, entry.position, selected])
+  const sameView = new URLSearchParams(loadedRoute.slice(1)).get("view") === dataView
   const [error, setError] = useState("")
+  const [search, setSearch] = useState(query)
+  useEffect(() => { setSearch(query) }, [view, query])
+  useEffect(() => {
+    if (search === query) return
+    const currentView = view
+    const timer = window.setTimeout(() => {
+      if (routeRef.current.view === currentView && routeRef.current.query === query) changeRoute({ query: search, page: 1, selected: null }, true)
+    }, 350)
+    return () => window.clearTimeout(timer)
+  }, [view, search, query])
+  const failures = useRef(0)
   const [auth, setAuth] = useState<boolean | null>(null)
   const [token, setToken] = useState("")
   const [simpleStatus, setSimpleStatus] = useState<SimpleStatusResponse | null>(null)
@@ -294,13 +322,32 @@ export function App() {
   const requestSerial = useRef(0)
   const controller = useRef<AbortController | null>(null)
 
-  const changeRoute = useCallback((patch: Partial<Route>, replace = false) => {
+  const changeRoute = useCallback((patch: Partial<Route>, replace = false, resetOrigin = false) => {
     const current = routeRef.current
-    if (patch.view && patch.view !== current.view && dirty.current && !window.confirm("设置尚未保存，离开后将丢失修改。是否离开？")) return
+    const viewChanged = !!patch.view && patch.view !== current.view
+    if (viewChanged && dirty.current && !window.confirm("设置尚未保存，离开后将丢失修改。是否离开？")) return
     const next = { ...current, ...patch }
-    if (patch.view && patch.view !== current.view) dirty.current = false
-    window.history[replace ? "replaceState" : "pushState"](null, "", routeHash(next))
-    routeRef.current = next; setRoute(next); setMobileNav(false); setError("")
+    const currentEntry = entryRef.current
+    const origin = resetOrigin ? undefined : viewChanged ? { position: currentEntry.position, view: current.view } : currentEntry.origin
+    if (viewChanged && !resetOrigin && document.activeElement instanceof HTMLElement) {
+      // Search remains mounted, so its exact result action can regain focus on return.
+      const triggers = originFocus.current
+      if (triggers.size >= 20) triggers.delete(triggers.keys().next().value!)
+      triggers.set(currentEntry.position, document.activeElement)
+    }
+    const changed = routeHash(next) !== routeHash(current)
+    const nextEntry: WorkflowHistory = { position: currentEntry.position + Number(changed && !replace), origin }
+    if (viewChanged) dirty.current = false
+    if (changed && !replace && !window.history.state?.oaradar) {
+      window.history.replaceState({ oaradar: currentEntry }, "")
+    }
+    window.history[changed && !replace ? "pushState" : "replaceState"]({ oaradar: nextEntry }, "", routeHash(next))
+    entryRef.current = nextEntry
+    setEntry(nextEntry)
+    routeRef.current = next
+    setRoute(next)
+    setMobileNav(false)
+    setError("")
   }, [])
   const navigate = useCallback((next: View, nextFilter = "", item: number | null = null) => {
     changeRoute({ view: next, query: "", filter: nextFilter, page: 1, selected: item })
@@ -308,61 +355,90 @@ export function App() {
   useEffect(() => {
     const update = () => {
       const next = readRoute()
+      const nextEntry = readWorkflowHistory()
       if (dirty.current && next.view !== routeRef.current.view && !window.confirm("设置尚未保存，是否离开？")) {
-        window.history.pushState(null, "", routeHash(routeRef.current)); return
+        const distance = entryRef.current.position - nextEntry.position
+        if (distance && window.history.state?.oaradar) {
+          window.history.go(distance)
+        } else {
+          const resetEntry = { position: 0 }
+          window.history.pushState({ oaradar: resetEntry }, "", routeHash(routeRef.current))
+          entryRef.current = resetEntry
+          setEntry(resetEntry)
+        }
+        return
       }
-      if (next.view !== routeRef.current.view) dirty.current = false
-      routeRef.current = next; setRoute(next); setError("")
+      if (next.view !== routeRef.current.view) {
+        dirty.current = false
+        restoringFocus.current = entryRef.current.origin?.position === nextEntry.position
+      }
+      entryRef.current = nextEntry
+      setEntry(nextEntry)
+      routeRef.current = next
+      setRoute(next)
+      setMobileNav(false)
+      setError("")
     }
     window.addEventListener("popstate", update)
-    window.addEventListener("hashchange", update)
-    return () => { window.removeEventListener("popstate", update); window.removeEventListener("hashchange", update) }
+    return () => window.removeEventListener("popstate", update)
   }, [])
   useEffect(() => {
     void api<{ required: boolean; authenticated: boolean }>("/api/auth/status").then(result => setAuth(!result.required || result.authenticated)).catch(reason => setError(String(reason)))
   }, [])
   const load = useCallback(async () => {
-    if (!auth) return
+    const matchesRoute = () => {
+      const current = routeRef.current
+      return requestView(current.view) === dataView && current.page === page && current.query === query && current.filter === filter
+    }
+    if (!auth || !matchesRoute()) return
     const serial = ++requestSerial.current
     controller.current?.abort()
     const abort = new AbortController(); controller.current = abort
+    if (["collection", "screening", "search"].includes(dataView)) {
+      setLoadedRoute(requestKey)
+      setLoading(false)
+      return
+    }
     setLoading(true)
     try {
       const params = new URLSearchParams({ page: String(page), page_size: "50" })
       if (query) params.set("query", query)
       if (filter) {
-        if (view === "markdown" && filter.startsWith("category:")) params.set("category", filter.slice(9))
-        else params.set(view === "done" ? filter === "no_attachment" ? "attachment_review" : "simple_status" : view === "pending" ? "filter" : "status", filter)
+        if (dataView === "markdown" && filter.startsWith("category:")) params.set("category", filter.slice(9))
+        else params.set(dataView === "done" ? filter === "no_attachment" ? "attachment_review" : "simple_status" : dataView === "pending" ? "filter" : "status", filter)
       }
-      const path = view === "overview" ? "/api/simple-status" : view === "settings" ? "/api/settings" : `/api/${view === "done" ? "done-archives" : view === "pending" ? "pending-notifications" : "markdown-outputs"}?${params}`
+      const path = dataView === "overview" ? "/api/simple-status" : dataView === "settings" ? "/api/settings" : `/api/${dataView === "done" ? "done-archives" : dataView === "pending" ? "pending-notifications" : "markdown-outputs"}?${params}`
       const response = await fetch(path, { signal: abort.signal, headers: { Accept: "application/json" } })
+      if (abort.signal.aborted || serial !== requestSerial.current || !matchesRoute()) return
       if (response.status === 401) { setAuth(false); throw new Error("本地会话已过期，请重新登录") }
       const result = await response.json()
       if (!response.ok) throw new Error(typeof result.detail === "string" ? result.detail : `请求失败 (${response.status})`)
-      if (serial !== requestSerial.current) return
-      if (view === "overview") setSimpleStatus(result)
-      else if (view === "settings") setSettings(result)
+      if (abort.signal.aborted || serial !== requestSerial.current || !matchesRoute()) return
+      if (dataView === "overview") setSimpleStatus(result)
+      else if (dataView === "settings") setSettings(result)
       else {
-        if (!Array.isArray(result.items)) throw new Error(view === "markdown" ? "Markdown 页面需要 V2 Web API；请重启 oaradar-web 服务后重试" : "页面需要 V2 Web API；请重启 oaradar-web 服务后重试")
-        const count = view === "markdown" ? result.item_total : result.total
+        if (!Array.isArray(result.items)) throw new Error(dataView === "markdown" ? "Markdown 页面需要 V2 Web API；请重启 oaradar-web 服务后重试" : "页面需要 V2 Web API；请重启 oaradar-web 服务后重试")
+        const count = dataView === "markdown" ? result.item_total : result.total
         setTotal(count)
         if (page > Math.max(1, Math.ceil(count / 50))) { changeRoute({ page: Math.max(1, Math.ceil(count / 50)) }, true); return }
-        if (view === "done") { setDone(result.items); setDoneMetrics(result.metrics) }
-        else if (view === "pending") setPending(result.items)
+        if (dataView === "done") { setDone(result.items); setDoneMetrics(result.metrics) }
+        else if (dataView === "pending") setPending(result.items)
         else setMarkdown(result.items)
       }
-      setLoadedView(view)
+      setLoadedRoute(requestKey)
+      failures.current = 0
       setError("")
     } catch (reason) {
-      if (!abort.signal.aborted && serial === requestSerial.current) setError(reason instanceof Error ? reason.message : "读取失败")
+      if (!abort.signal.aborted && serial === requestSerial.current && matchesRoute()) { failures.current++; setError(reason instanceof Error ? reason.message : "读取失败") }
     } finally { if (serial === requestSerial.current) setLoading(false) }
-  }, [auth, view, page, query, filter, changeRoute])
+  }, [auth, dataView, page, query, filter, requestKey, changeRoute])
   useEffect(() => { void load(); return () => controller.current?.abort() }, [load])
   useEffect(() => {
-    if (!auth || view === "settings") return
-    const timer = window.setInterval(() => { if (!document.hidden && !loading) void load() }, 5000)
+    if (!auth || ["collection", "screening", "search", "settings"].includes(view)) return
+    const active = view === "overview" || view === "tasks" ? [simpleStatus?.archive.status, simpleStatus?.markdown.status, simpleStatus?.pending.status].includes("working") : view === "done" ? done.some(row => row.pipeline_status === "processing" || row.delivery?.status === "working") : view === "markdown" ? markdown.some(row => row.delivery.status === "working") : pending.some(row => ["queued", "running"].includes(row.summary_status) || ["sending", "queued", "retrying"].includes(row.feishu_status))
+    const timer = window.setInterval(() => { if (!document.hidden && !loading) void load() }, pollDelay(active, failures.current))
     return () => window.clearInterval(timer)
-  }, [auth, view, load, loading])
+  }, [auth, view, load, loading, simpleStatus, done, markdown, pending])
   const login = async (event: React.FormEvent) => {
     event.preventDefault(); setLoading(true); setError("")
     try { await postApi("/api/auth/login", { token }); setToken(""); setAuth(true) }
@@ -370,30 +446,54 @@ export function App() {
     finally { setLoading(false) }
   }
   const setPage = (value: number) => changeRoute({ page: value })
-  const setQuery = (value: string) => changeRoute({ query: value, page: 1 }, true)
+  const setQuery = (value: string) => setSearch(value)
   const setFilter = (value: string) => changeRoute({ filter: value, page: 1, selected: null })
   const onSelect = (id: number | null) => changeRoute({ selected: id })
   if (auth === false) return <main className="login-page"><form onSubmit={event => void login(event)}><h1>OARadar 本地登录</h1><p>输入本机服务提供的访问令牌。</p><label>访问令牌<input type="password" value={token} onChange={event => setToken(event.target.value)} autoComplete="off" required/></label><button disabled={loading}>登录</button>{error && <p role="alert">{error}</p>}</form></main>
   return <div className="app-shell">
-    <aside className={`sidebar ${mobileNav ? "sidebar-open" : ""}`}>
+    {mobileNav && <button className="mobile-nav-scrim" aria-label="关闭导航" onClick={() => setMobileNav(false)}/>}
+    <aside id="primary-sidebar" className={`sidebar ${mobileNav ? "sidebar-open" : ""}`}>
+      <button className="icon-button mobile-nav-close" title="关闭导航" onClick={() => setMobileNav(false)}><X size={18}/></button>
       <div className="brand"><span className="brand-mark">OA</span><div><strong>OARadar</strong><small>本地知识工作台</small></div></div>
-      <nav aria-label="一级导航">{NAV.map(item => <button key={item.id} aria-current={view === item.id ? "page" : undefined} className={`nav-item ${view === item.id ? "nav-active" : ""}`} onClick={() => navigate(item.id)}><item.icon size={18}/><span>{item.label}</span></button>)}</nav>
-      <div className="privacy"><ShieldCheck size={16}/><span>只读连接<br/><small>OA 内容仅保存在本机</small></span></div>
+      <nav aria-label="一级导航">
+        {CORE_VIEWS.map(id => {
+          const item = NAV.find(candidate => candidate.id === id)!
+          return <button key={id} aria-current={view === id ? "page" : undefined} className={`nav-item ${view === id ? "nav-active" : ""}`} onClick={() => changeRoute({ view: id, query: "", filter: "", page: 1, selected: null }, false, true)}><item.icon size={18}/><span>{item.label}</span></button>
+        })}
+        <details className="secondary-navigation" open={!CORE_VIEWS.includes(view)}>
+          <summary>更多工具</summary>
+          {NAV.filter(item => !CORE_VIEWS.includes(item.id)).map(item => <button key={item.id} aria-current={view === item.id ? "page" : undefined} className={`nav-item ${view === item.id ? "nav-active" : ""}`} onClick={() => changeRoute({ view: item.id, query: "", filter: "", page: 1, selected: null }, false, true)}><item.icon size={16}/><span>{item.label}</span></button>)}
+        </details>
+      </nav>
+      <div className="privacy"><ShieldCheck size={16}/><span>只读连接<br/><small>原件保存在本机</small></span></div>
     </aside>
-    <main className="workspace">
+    <main className="workspace workflow-page" inert={mobileNav || undefined}>
       <header className="topbar">
-        <button className="icon-button menu-button" title="打开导航" aria-expanded={mobileNav} onClick={() => setMobileNav(!mobileNav)}><Menu size={19}/></button>
-        <div><h1>{NAV.find(item => item.id === view)?.label}</h1><p>{view === "overview" ? "优先处理异常，查看在线核验、原件归档与交付进度" : view === "settings" ? "本地处理、通知与输出设置" : "查看事项进展、结果和需要处理的问题"}</p></div>
-        <button className="icon-button refresh" title="刷新当前页面" onClick={() => void load()} disabled={loading}><RefreshCw size={18} className={loading ? "spin" : ""}/></button>
+        <button className="icon-button menu-button" title="打开导航" aria-controls="primary-sidebar" aria-expanded={mobileNav} onClick={() => setMobileNav(!mobileNav)}><Menu size={19}/></button>
+        <div><h1 ref={heading} tabIndex={-1}>{NAV.find(item => item.id === view)?.label}</h1><p>{NAV.find(item => item.id === view)?.description}</p></div>
+        {!managesOwnData && <button className="icon-button refresh" title="刷新当前页面" onClick={() => void load()} disabled={loading}><RefreshCw size={18} className={loading ? "spin" : ""}/></button>}
       </header>
+      {returnToOrigin && <div className="workflow-return"><button className="simple-link" onClick={returnToOrigin}><ArrowLeft size={16}/>{returnLabel}</button></div>}
       {error && <div className="error-banner" role="alert"><CircleAlert size={18}/><span>{error}</span><button title="关闭" onClick={() => setError("")}><X size={17}/></button></div>}
       {auth === null && <p>正在验证本地会话…</p>}
-      {auth && loading && loadedView !== view && <p role="status" aria-live="polite">正在读取 OA 同步数据，请稍候…</p>}
-      {auth && loadedView === view && <>
-        {view === "overview" && simpleStatus && <SimpleOverviewView data={simpleStatus} onJump={navigate}/>}
-        {view === "pending" && <PendingView rows={pending} total={total} page={page} pageSize={50} setPage={setPage} query={query} setQuery={setQuery} filter={filter} setFilter={setFilter} selectedId={selected} onSelect={onSelect} refresh={load}/>}
-        {view === "done" && <SimpleDoneView rows={done} total={total} metrics={doneMetrics} page={page} setPage={setPage} query={query} setQuery={setQuery} filter={filter as SimpleDoneFilter | ""} setFilter={setFilter} selectedId={selected} onSelect={onSelect} refresh={load} onMarkdown={id => navigate("markdown", "", id)}/>}
-        {view === "markdown" && <MarkdownView rows={markdown} total={total} page={page} setPage={setPage} query={query} setQuery={setQuery} filter={filter} setFilter={setFilter} selectedId={selected} onSelect={onSelect} refresh={load} onArchive={id => navigate("done", "", id)}/>}
+      {auth && !managesOwnData && !ready && !error && <p role="status">正在读取 OA 同步数据，请稍候…</p>}
+      {auth && (view === "search" || searchVisited) && <div hidden={view !== "search"}><KnowledgeSearchView onOpenItem={id => navigate("markdown", "", id)}/></div>}
+      {auth && sameView && <>
+        {(view === "overview" || view === "tasks") && simpleStatus && <SimpleOverviewView data={simpleStatus} onJump={navigate} monitor={view === "tasks"}/>}
+        {view === "tasks" && <TaskHistory/>}
+        {view === "collection" && <>
+          <nav className="workflow-steps" aria-label="采集相关环节">
+            <button onClick={() => navigate("screening")}>检查附件筛选</button>
+            <button onClick={() => navigate("done")}>查看已办原件</button>
+            <button onClick={() => navigate("markdown")}>进入文档处理</button>
+            <button onClick={() => navigate("tasks")}>查看运行记录</button>
+          </nav>
+          <DoneCollectionPanel refresh={load} initiallyExpanded/>
+        </>}
+        {view === "screening" && <TitleScreeningPanel refresh={load} onSelect={id => navigate("done", "", id)} onSettings={() => navigate("settings")} initiallyExpanded/>}
+        {view === "pending" && <PendingView resultsPending={!ready} rows={ready ? pending : []} total={ready ? total : 0} page={page} pageSize={50} setPage={setPage} query={search} setQuery={setQuery} filter={filter} setFilter={setFilter} selectedId={selected} onSelect={onSelect} refresh={load}/>}
+        {view === "done" && <SimpleDoneView resultsPending={!ready} rows={ready ? done : []} total={ready ? total : 0} metrics={doneMetrics} page={page} setPage={setPage} query={search} setQuery={setQuery} filter={filter as SimpleDoneFilter | ""} setFilter={setFilter} selectedId={selected} onSelect={onSelect} refresh={load} onCollection={() => navigate("collection")} onScreening={() => navigate("screening")} onReturn={returnToOrigin} returnLabel={returnLabel} onMarkdown={id => navigate("markdown", "", id)}/>}
+        {view === "markdown" && <MarkdownView resultsPending={!ready} rows={ready ? markdown : []} total={ready ? total : 0} currentResults={ready && search === query} page={page} setPage={setPage} query={search} setQuery={setQuery} filter={filter} setFilter={setFilter} selectedId={selected} onSelect={onSelect} refresh={load} onReturn={returnToOrigin} returnLabel={returnLabel} onArchive={id => navigate("done", "", id)} onSearch={() => navigate("search")}/>}
         {view === "settings" && settings && <SimpleSettingsView initial={settings} onDirtyChange={onDirtyChange}/>}
       </>}
     </main>

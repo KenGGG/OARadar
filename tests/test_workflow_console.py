@@ -202,7 +202,23 @@ def test_markdown_preview_rejects_traversal_and_symlinks(local_db, tmp_path):
     path.unlink()
     outside = tmp_path / "private.txt"
     outside.write_text("synthetic secret", encoding="utf-8")
-    path.symlink_to(outside)
+    try:
+        path.symlink_to(outside)
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) != 1314:
+            raise
+        # Directory junctions are real Windows reparse points and require no
+        # symlink privilege. Exercise the same resolved-path escape boundary.
+        import _winapi
+        target = tmp_path / 'outside-directory'
+        target.mkdir()
+        (target / path.name).write_text('synthetic secret', encoding='utf8')
+        junction = path.parent / 'linked-directory'
+        _winapi.CreateJunction(str(target), str(junction))
+        with Session(engine) as session:
+            export = session.get(MarkdownExport, eid)
+            export.markdown_relpath = (junction / path.name).relative_to(settings.workspace_root).as_posix()
+            session.commit()
     with pytest.raises(ValueError):
         markdown_document_path(settings, eid)
 

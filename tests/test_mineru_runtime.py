@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -19,7 +20,14 @@ def test_owned_service_stops_after_parse_or_error(tmp_path, monkeypatch, failure
         return {'version': 'test'}
     monkeypatch.setattr(parser, '_health_payload', probe)
     process = SimpleNamespace(poll=lambda: None)
-    monkeypatch.setattr(runtime.subprocess, 'Popen', lambda *a, **kw: process)
+    uploads = []
+    def launch(command, **kwargs):
+        path = Path(command[command.index('--upload-dir') + 1])
+        assert path.parent == tmp_path and path.is_dir()
+        (path / 'synthetic-blob').write_bytes(b'sample')
+        uploads.append(path)
+        return process
+    monkeypatch.setattr(runtime.subprocess, 'Popen', launch)
     stopped = []
     monkeypatch.setattr(runtime, '_stop', stopped.append)
     monkeypatch.setattr(runtime, 'lock_exclusive', lambda _: None)
@@ -31,6 +39,7 @@ def test_owned_service_stops_after_parse_or_error(tmp_path, monkeypatch, failure
     except ValueError:
         assert failure
     assert stopped == [process]
+    assert len(uploads) == 1 and not uploads[0].exists()
 
 
 def test_availability_does_not_start_service(tmp_path, monkeypatch):

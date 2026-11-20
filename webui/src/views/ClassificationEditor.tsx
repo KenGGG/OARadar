@@ -1,5 +1,6 @@
+import { postApi } from "../lib/api"
 import { useState } from "react"
-import { postApi } from "../App"
+
 
 const CATEGORIES = [
   "01_公司治理与决策", "02_业务项目与投放租后", "03_风险合规审计法务",

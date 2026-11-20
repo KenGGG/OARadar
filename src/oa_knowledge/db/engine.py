@@ -6,6 +6,24 @@ from typing import Any, Iterator
 
 from sqlalchemy import Engine, create_engine, event
 from sqlalchemy.orm import Session
+from sqlalchemy.exc import OperationalError
+import sqlite3
+import time
+
+
+def begin_immediate(session: Session, *, timeout: float = 60) -> None:
+    """Retry only acquisition of a writer, before any business writes occur."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            session.connection().exec_driver_sql('BEGIN IMMEDIATE')
+            return
+        except OperationalError as exc:
+            code = getattr(exc.orig, 'sqlite_errorcode', None)
+            session.rollback()
+            if code is None or code & 0xff not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED} or time.monotonic() >= deadline:
+                raise
+            time.sleep(min(0.25, max(0, deadline - time.monotonic())))
 
 
 def create_db_engine(path: Path) -> Engine:

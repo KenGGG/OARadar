@@ -252,7 +252,8 @@ def summarize_pending(settings: Settings, engine, logical_item_id: int) -> Summa
         ))
         if existing:
             return existing
-        idem = f"pending:{logical_item_id}:{input_hash}:{settings.llm.model}:pending-v2"
+        summary_model = settings.pending_proxy.model if settings.pending_proxy.enabled else settings.llm.model
+        idem = f"pending:{logical_item_id}:{input_hash}:{summary_model}:pending-v2"
         job = session.scalar(select(SummaryJob).where(SummaryJob.idempotency_key == idem))
         if job is None:
             job = SummaryJob(logical_item_id=logical_item_id, snapshot_id=snapshot.id, summary_kind="pending",
@@ -266,7 +267,22 @@ def summarize_pending(settings: Settings, engine, logical_item_id: int) -> Summa
         attempt = job.attempts
         max_attempts = job.max_attempts
 
-    if not settings.llm.enabled:
+    if settings.pending_proxy.enabled:
+        from oa_knowledge.pending_provider import PendingProxyClient
+        proxy = settings.pending_proxy
+        budget = ContextBudget(context_window=proxy.context_window,
+                               max_output_tokens=proxy.max_tokens, system_tokens=2000,
+                               safety_margin=settings.llm.context_safety_margin)
+        try:
+            summary = summarize_evidence(PendingProxyClient(proxy), payload,
+                                         max_input_tokens=budget.max_input_tokens)
+            result = {"model": proxy.model, "provider": "pending_proxy", "fallback": False}
+        except PendingSummaryError:
+            if attempt < max_attempts:
+                raise
+            summary = deterministic_pending_fallback(payload)
+            result = {"model": "deterministic-fallback", "provider": "deterministic-fallback", "fallback": True}
+    elif not settings.llm.enabled:
         summary = deterministic_pending_fallback(payload)
         result = {"model": "deterministic-fallback", "provider": "deterministic-fallback", "elapsed_seconds": None, "fallback": True}
     else:

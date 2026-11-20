@@ -237,6 +237,21 @@ class OperationWorker:
         return "oa" in command and "worker" in command
 
     def run_once(self) -> bool:
+        # Desktop inventory/download batches release the browser between
+        # checkpoints. Do not let audit/realtime work take every intervening
+        # slot and starve the daily scan. The separate local delivery worker
+        # continues executing conversion stages independently.
+        now = datetime.now(timezone.utc)
+        with Session(self.engine) as session:
+            desktop_collection_waiting = session.scalar(select(OperationJob.id).where(
+                OperationJob.job_type.in_(("done_inventory", "done_download")),
+                OperationJob.status.in_(("queued", "running")),
+                OperationJob.lease_owner.is_not(None),
+                OperationJob.lease_owner != self.owner,
+                OperationJob.lease_expires_at > now,
+            ).limit(1))
+        if desktop_collection_waiting is not None:
+            return False
         # Keep verified migration ahead of historical Markdown work. During an
         # unfinished audit this is a cheap no-op; after completion it creates
         # the durable migration job before history can be claimed.
@@ -718,20 +733,43 @@ class OperationWorker:
             def inspect(item) -> AuditObservation:
                 if not item.workitem_id_text:
                     raise RuntimeError("OA item identifier unavailable")
-                capture = verification_adapter.capture_direct(
-                    browser.base_url, item.workitem_id_text,
-                    max_depth=self.settings.collector.max_attachment_depth,
-                    total_timeout_seconds=self.settings.online_audit.item_timeout_seconds,
-                    download_timeout_seconds=self.settings.online_audit.download_timeout_seconds,
-                )
+                try:
+                    capture = verification_adapter.capture_direct(
+                        browser.base_url, item.workitem_id_text,
+                        max_depth=self.settings.collector.max_attachment_depth,
+                        total_timeout_seconds=self.settings.online_audit.item_timeout_seconds,
+                        download_timeout_seconds=self.settings.online_audit.download_timeout_seconds,
+                    )
+                except LookupError:
+                    if not inventory_only:
+                        raise
+                    # An unavailable generic summary is not proof of an empty
+                    # inventory. Try the actual Done-list link, still metadata
+                    # only, before requiring manual access checks.
+                    from oa_knowledge.collector.done import DoneAdapter
+                    from oa_knowledge.cli import _oa_detail_url
+                    with Session(self.engine) as db:
+                        manifest = db.get(OAManifestItem, item.manifest_item_id)
+                        page_number = manifest.list_page
+                    listing = DoneAdapter(browser.page, f'{browser.base_url}{self.settings.browser.done_list_path}')
+                    listing.open_list()
+                    located = listing.locate_item(page_number, item.title, item.workitem_id_text, self.settings.collector.list_page_delay_seconds)
+                    link = listing.detail_link_for_item(located)
+                    capture = verification_adapter.capture(
+                        located, direct_url=_oa_detail_url(browser.base_url, link) if link else None,
+                        max_depth=self.settings.collector.max_attachment_depth,
+                        total_timeout_seconds=self.settings.online_audit.item_timeout_seconds,
+                        download_timeout_seconds=self.settings.online_audit.download_timeout_seconds,
+                    )
                 if any(
                     issue.get("kind") == "capture_timeout"
                     for issue in capture.capture_issues
                 ):
                     raise TimeoutError("online audit item capture timed out")
                 if inventory_only:
-                    from oa_knowledge.online_audit import observe_inventory_capture
-                    return observe_inventory_capture(capture)
+                    from oa_knowledge.online_audit import observe_inventory_capture, resolve_inventory_alias
+                    return observe_inventory_capture(capture, resolve_alias=lambda alias, candidates, container:
+                        resolve_inventory_alias(self.settings, self.engine, item.oa_item_key, alias, candidates, container))
                 attachments = list(capture.attachments)
                 for container in capture.related_containers:
                     attachments.extend(container.attachments)
@@ -782,6 +820,17 @@ class OperationWorker:
         result = subprocess.run(command, cwd=Path.cwd(), capture_output=True, text=True)
         self._finish(job_id, "completed" if result.returncode == 0 else "failed", None if result.returncode == 0 else f"incremental_exit_{result.returncode}")
 
+    def _heartbeat_pipeline_browser(self, task_id: int) -> None:
+        from oa_knowledge.db.models import ResourceLease
+        from oa_knowledge.resources import ResourceCoordinator
+        owners = tuple(f'{self.owner}:{kind}:{task_id}' for kind in ('done', 'pending', 'oa-resync'))
+        with Session(self.engine) as session:
+            leases = list(session.execute(select(ResourceLease.id, ResourceLease.owner_id).where(
+                ResourceLease.resource_kind == 'oa_browser', ResourceLease.owner_id.in_(owners))))
+        coordinator = ResourceCoordinator(self.engine)
+        for lease_id, owner in leases:
+            coordinator.heartbeat(lease_id, owner, ttl_seconds=600)
+
     def _execute_pipeline_task(self, task: PipelineTask) -> None:
         from oa_knowledge.production_pipeline import CORE_PIPELINE_STAGES
 
@@ -798,6 +847,10 @@ class OperationWorker:
                 try:
                     if not self.production_queue.heartbeat(task.id, self.owner):
                         return
+                    # Attachment capture can outlast the browser's ten-minute
+                    # lease. Keep that lease alive with its owning task so a
+                    # daily scan cannot open the same Chrome profile midway.
+                    self._heartbeat_pipeline_browser(task.id)
                 except Exception:
                     # The business task remains authoritative; a transient
                     # SQLite contention will be retried on the next heartbeat.
@@ -900,6 +953,9 @@ class OperationWorker:
                 raise FileNotFoundError("archived item is missing")
             files = session.scalars(select(ArchivedFile).where(ArchivedFile.oa_item_id == item.id).order_by(ArchivedFile.id)).all()
             source_ids = [file.id for file in self._historical_source_files(files)]
+            requested = json.loads(task.payload_json or '{}').get('repair_file_ids')
+            if isinstance(requested, list) and all(type(value) is int for value in requested):
+                source_ids = [value for value in source_ids if value in set(requested)]
             all_jobs = session.scalars(
                 select(ParseJob).where(ParseJob.file_id.in_(source_ids)).order_by(ParseJob.id.desc())
             ).all() if source_ids else []
@@ -1003,7 +1059,7 @@ class OperationWorker:
 
     def _pipeline_classify(self, task: PipelineTask) -> None:
         from oa_knowledge.markdown_delivery import require_current_classified_decision
-        from oa_knowledge.source_markdown.service import publish_active_artifact
+        from oa_knowledge.source_markdown.service import MissingParseProduct, publish_active_artifact
 
         from oa_knowledge.db.models import ArchiveClassificationPlan, OAManifestItem
         with Session(self.engine) as session:
@@ -1020,7 +1076,14 @@ class OperationWorker:
                                 ArchivedFile.download_status=='verified',ArchivedFile.content_object_id.is_not(None))):
                             if session.scalar(select(ParseArtifact.id).where(ParseArtifact.content_object_id==source.content_object_id,
                                     ParseArtifact.lifecycle_status=='valid').limit(1)) is not None:
-                                publish_active_artifact(session,self.settings,source.id)
+                                try:
+                                    publish_active_artifact(session,self.settings,source.id,library_decision=decision)
+                                except MissingParseProduct:
+                                    session.rollback()
+                                    self.production_queue.advance(
+                                        task.id, self.owner, "attachment_inventory"
+                                    )
+                                    return
                     session.commit()
                     if excluded:self.production_queue.complete(task.id,self.owner)
                     else:self.production_queue.advance(task.id,self.owner,'index_publish')
@@ -1158,13 +1221,30 @@ class OperationWorker:
         return type(exc).__name__ in {"UnsupportedFormatException", "FileConversionException"}
 
     def _handle_nonfatal_parse_error(self, job_id: int, exc: Exception) -> bool:
-        if not self._nonfatal_parse_error(exc):
+        needs_review = isinstance(exc, RuntimeError) and str(exc) == 'word_scan_layout_requires_review'
+        unsupported = isinstance(exc, RuntimeError) and str(exc).startswith((
+            'archive_entry_unsupported:', 'ofd_page_requires_ocr',
+            'ofd_composite_objects_need_review', 'ofd_annotation_images_need_review',
+            'ofd_annotation_requires_ocr', 'ofd_annotation_page_missing',
+            'ofd_member_size_limit',
+        ))
+        if not self._nonfatal_parse_error(exc) and not unsupported and not needs_review:
             return False
         with Session(self.engine) as session:
             job = session.get(ParseJob, job_id)
             if job is not None:
                 job.status = "skipped"
-                job.error_code = "unsupported_format"
+                job.error_code = str(exc).split(':', 1)[0] if unsupported or needs_review else "unsupported_format"
+                if needs_review:
+                    from oa_knowledge.db.models import ReviewEntry
+                    if session.scalar(select(ReviewEntry.id).where(
+                        ReviewEntry.file_id == job.file_id, ReviewEntry.kind == job.error_code,
+                        ReviewEntry.status == 'pending',
+                    )) is None:
+                        source = session.get(ArchivedFile, job.file_id)
+                        session.add(ReviewEntry(kind=job.error_code, file_id=job.file_id,
+                            item_id=source.oa_item_id if source else None,
+                            details_json=json.dumps({'source': 'libreoffice_parser', 'conversion_incomplete': True})))
                 session.commit()
         return True
 
@@ -1629,7 +1709,7 @@ class OperationWorker:
         markdown_key = f"markdown:{task.logical_item_key}:{result.content_signature}:v1"
         self.production_queue.enqueue(
             "markdown_delivery", task.logical_item_key, "attachment_inventory", markdown_key,
-            payload={"archive_content_signature": result.content_signature},
+            payload={"archive_content_signature": result.content_signature, "local_delivery": True},
         )
         self.production_queue.complete(task.id, self.owner)
 

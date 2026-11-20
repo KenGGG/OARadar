@@ -54,16 +54,6 @@ def main():
     proposed = [Path(e['path']) for e in old['planned']]
     proposed += [Path(e['preserved_path']) for e in old.get('protected_remnant_moves', []) if e['status'] == 'consolidated']
     targets, skips = [], []
-    references = set()
-    for table in ['parse_jobs', 'parse_artifacts']:
-        columns = [r[1] for r in db.execute('PRAGMA table_info(' + table + ')')]
-        for col in ['output_relpath', 'markdown_relpath', 'assets_relpath']:
-            if col not in columns:
-                continue
-            for (value,) in db.execute(f'SELECT {col} FROM {table} WHERE {col} IS NOT NULL'):
-                parts = Path(value.replace('\\', '/')).parts
-                if 'parse' in parts and len(parts) > parts.index('parse') + 1:
-                    references.add(parts[parts.index('parse') + 1])
     for path in proposed:
         path = path.resolve()
         if not path.is_relative_to(root) or not path.exists():
@@ -76,11 +66,7 @@ def main():
                    or re.fullmatch(r'runtime/[^/]+\.log', rel)
                    or rel == 'runtime/tools/downloads'
                    or rel.startswith('runtime/cleanup-remnants/'))
-        if rel.startswith('runtime/cache/work/parse/'):
-            job_id = path.name
-            allowed = job_id.isdigit() and job_id not in references
-            row = db.execute('SELECT status FROM parse_jobs WHERE id=?', (job_id,)).fetchone()
-            allowed = allowed and row is not None and row['status'] == 'completed'
+        # Parse artifacts are revalidated at deletion by plan_workspace_cleanup --apply-parse.
         if not allowed:
             skips.append(str(path))
             continue

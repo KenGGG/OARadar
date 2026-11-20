@@ -37,6 +37,8 @@ def evaluate_eligibility(file_path: Path, *, duplicate_content: bool = False) ->
     evidence["filename_normalized"] = decision.filename_normalized
     if detected in {'zip','rar','7z'}:
         return KnowledgeEligibilityDecision(True,'KNOWLEDGE_ELIGIBLE',detected,'archive',evidence)
+    if detected == 'ofd' and decision.status_code == 'parseable':
+        return KnowledgeEligibilityDecision(True,'KNOWLEDGE_ELIGIBLE',detected,'ofd',evidence)
     if path.name.lower() in TECHNICAL_NAMES:
         return KnowledgeEligibilityDecision(False, "OA_TECHNICAL_METADATA", detected, "source_evidence_only", evidence)
     if suffix in {".html", ".htm"} and any(marker in path.stem.lower() for marker in FRAME_MARKERS):

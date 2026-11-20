@@ -70,6 +70,7 @@ export interface SimpleOaActivity {
 }
 
 export interface SimpleAttentionItem {
+  detail?: string | null
   label: string
   severity: AttentionSeverity
   jump: AttentionJump
@@ -87,7 +88,9 @@ export interface SimpleStatusResponse {
   archive: WorkflowSummary
   markdown: WorkflowSummary
   local_delivery?: {
-    live?: boolean; status?: "running" | "stopped" | "blocked" | "finished" | "unknown"
+    live?: boolean; status?: "running" | "waiting" | "stopped" | "blocked" | "finished" | "unknown"
+    source?: string; queued?: number; running?: number; failed?: number; historical_failed?: number
+    waiting_items?: number; member_checkpoints?: number; last_progress_at?: string | null; stall_suspected?: boolean
     current_title?: string | null; current_attachment?: string | null; parser?: string; actual_format?: string
     available: boolean; message?: string; updated_at?: string; stale?: boolean; stage?: string
     scope_done_items?: number; processed?: number; excluded?: number

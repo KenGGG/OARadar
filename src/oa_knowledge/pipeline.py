@@ -128,7 +128,8 @@ class ParsePipeline:
                             elif kind in {'doc','ppt','pptx'}:
                                 incomplete_native=True
                         old_archive_listing=kind in {'zip','rar','7z'} and artifact.engine!='archive'
-                        if not incomplete_native and not old_archive_listing:
+                        old_ofd_layout = artifact.engine == 'ofd' and artifact.engine_version != self._engine_version('ofd')
+                        if not incomplete_native and not old_archive_listing and not old_ofd_layout:
                             return artifact.parse_job_id
 
             eligibility = evaluate_eligibility(file_path)
@@ -140,6 +141,8 @@ class ParsePipeline:
             target_engine = engine or self.settings.parser.default_engine
             if engine is None and eligibility.routing_hint=='archive':
                 target_engine='archive'
+            elif engine is None and eligibility.routing_hint=='ofd':
+                target_engine='ofd'
             elif engine is None and eligibility.routing_hint=='mineru' and self.settings.mineru.enabled:
                 target_engine='mineru'
             elif engine is None and target_engine=='markitdown':
@@ -171,6 +174,19 @@ class ParsePipeline:
             ).scalar_one_or_none()
 
             if existing:
+                if (target_engine == 'ofd'
+                        and ((existing.status == 'skipped' and existing.error_code in {
+                            'ofd_page_requires_ocr', 'ofd_annotation_images_need_review', 'ofd_local_ocr_failed'})
+                             or (existing.status == 'unsupported' and existing.error_code == 'ofd_member_size_limit'))
+                        and existing.engine_version != self._engine_version('ofd')):
+                    # A new OFD implementation can now recognize an earlier
+                    # scan. Retry once per version, retaining the durable job.
+                    existing.engine_version = self._engine_version('ofd')
+                    existing.status = 'queued'
+                    existing.error_code = None
+                    existing.output_relpath = None
+                    session.commit()
+                    return existing.id
                 if existing.status in ("completed",):
                     artifact = session.scalar(
                         select(ParseArtifact)
@@ -181,12 +197,17 @@ class ParsePipeline:
                     product = resolve_cache_path(self.settings, artifact.output_relpath) if artifact is not None else None
                     product_is_current = bool(
                         artifact is not None
+                        # An intact low-quality attempt is terminal for normal
+                        # automatic scans. Explicit parser selection authorizes
+                        # a targeted repair instead of endlessly reusing it.
+                        and (artifact.lifecycle_status == 'valid' or
+                             engine is None and artifact.lifecycle_status == 'rejected')
+                        and artifact.source_sha256 == file_sha
+                        and (target_engine != 'ofd' or artifact.engine_version == self._engine_version('ofd'))
                         and product is not None
                         and product.is_file()
-                        and (
-                            not artifact.product_sha256
-                            or sha256_file(product) == artifact.product_sha256
-                        )
+                        and artifact.product_sha256
+                        and sha256_file(product) == artifact.product_sha256
                     )
                     if product_is_current:
                         return existing.id
@@ -305,11 +326,13 @@ class ParsePipeline:
                 ParseArtifact.engine == job.engine,
                 ParseArtifact.lifecycle_status == 'valid',
                 ParseArtifact.source_sha256 == file_rec.sha256,
+                ParseArtifact.engine_version == self._engine_version('ofd') if job.engine == 'ofd' else True,
             ).order_by(ParseArtifact.id.desc()).limit(1))
             if shared is not None:
                 product = resolve_cache_path(self.settings, shared.output_relpath)
                 if product.is_file() and shared.product_sha256 and sha256_file(product) == shared.product_sha256:
                     job.status = 'completed'; job.quality_score = shared.quality_score
+                    job.engine_version = shared.engine_version
                     job.output_relpath = shared.output_relpath; job.config_hash = shared.config_hash
                     job.error_code = None
                     session.commit()
@@ -335,6 +358,10 @@ class ParsePipeline:
                 elif engine_name == 'archive':
                     from oa_knowledge.parsers.archive_parser import parse_with_archive
                     result=parse_with_archive(file_path,output_dir,settings=self.settings)
+                elif engine_name == 'ofd':
+                    from oa_knowledge.parsers.ofd_parser import parse_with_ofd
+                    from oa_knowledge.parsers.windows_ocr import image_text
+                    result=parse_with_ofd(file_path,output_dir,ocr_image=image_text)
                 else:
                     raise ValueError(f"Unsupported parser engine: {engine_name}")
             except RuntimeError as exc:
@@ -376,6 +403,7 @@ class ParsePipeline:
 
             # Update job
             job.status = "completed"
+            job.engine_version = result.engine_version
             job.quality_score = result.quality_score
             job.output_relpath = str(result.output_path.relative_to(self.settings.cache_root))
             job.config_hash = result.config_hash
@@ -477,6 +505,9 @@ class ParsePipeline:
         return summary
 
     def _engine_version(self, engine: str) -> str:
+        if engine == 'ofd':
+            from oa_knowledge.parsers.ofd_parser import VERSION
+            return VERSION
         if engine == "markitdown":
             try:
                 import markitdown as md

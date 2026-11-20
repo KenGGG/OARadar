@@ -5,6 +5,7 @@ Run after npm run build with OARADAR_BROWSER_TESTS=1. No OA connection is made.
 import functools
 import json
 import os
+import socket
 from pathlib import Path
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -13,10 +14,79 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 from playwright.sync_api import sync_playwright, expect
 
-from oa_knowledge.config import load_settings
+from oa_knowledge.config import Settings, load_settings
 from oa_knowledge.web.console_views import settings_view
 
 pytestmark = pytest.mark.skipif(os.environ.get("OARADAR_BROWSER_TESTS") != "1", reason="Opt in to synthetic Chrome UI tests with OARADAR_BROWSER_TESTS=1")
+
+# conftest isolates USERPROFILE for application storage. Windows Chromium uses
+# the real profile root to initialize PathService even with its own temporary
+# user-data-dir; a fabricated USERPROFILE makes it reject remote debugging.
+_BROWSER_USERPROFILE = os.environ.get('USERPROFILE')
+
+
+@pytest.fixture
+def live_console(tmp_path):
+    """Serve the built console and actual API against an isolated SQLite archive."""
+    import uvicorn
+    from sqlalchemy.orm import Session
+
+    from oa_knowledge.db.engine import create_db_engine
+    from oa_knowledge.db.models import Base
+    from oa_knowledge.web.app import create_web_app
+    from test_workflow_console import seed_done
+
+    settings = Settings.model_validate({"app": {"data_root": str(tmp_path / "data")}})
+    engine = create_db_engine(settings.database_path)
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine) as session:
+            item, manifest, _, export = seed_done(session)
+            export.status = "success"
+            item_id, manifest_id = item.id, manifest.id
+            document = settings.workspace_root / export.markdown_relpath
+            document.parent.mkdir(parents=True, exist_ok=True)
+            document.write_text(
+                "---\narchive_category_id: GROUP\ntags: [synthetic-tag]\n---\n"
+                "# Synthetic integration preview\n\nIntegration body marker",
+                encoding="utf-8",
+            )
+            session.commit()
+    finally:
+        engine.dispose()
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        settings.web.port = listener.getsockname()[1]
+        url = f"http://127.0.0.1:{settings.web.port}/"
+        app = create_web_app(settings)
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning", lifespan="off"))
+        thread = Thread(target=server.run, kwargs={"sockets": [listener]}, daemon=True)
+        thread.start()
+        try:
+            with sync_playwright() as playwright:
+                browser = launch_chromium(playwright)
+                page = browser.new_page()
+                page.route("**/*", lambda route: route.continue_() if route.request.url.startswith(url) else route.abort())
+                errors = []
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                try:
+                    yield page, url, item_id, manifest_id
+                finally:
+                    browser.close()
+                assert not errors
+        finally:
+            server.should_exit = True
+            thread.join(timeout=5)
+
+
+def launch_chromium(playwright):
+    executable = os.environ.get("OARADAR_TEST_CHROME")
+    browser_env = dict(os.environ)
+    if os.name == "nt" and _BROWSER_USERPROFILE:
+        browser_env["USERPROFILE"] = _BROWSER_USERPROFILE
+    return playwright.chromium.launch(headless=True, executable_path=executable, env=browser_env)
 
 
 @pytest.fixture
@@ -48,24 +118,50 @@ def ui(config_file):
             if method == "POST": status, data = 405, {"detail": "PATCH required"}
             elif method == "PATCH": data = {**form, "restart_required": True}
             else: data = form
+        elif path == "/api/service-health": data = {"services": [], "classification": None}
+        elif path == "/api/schedule/status": data = {"recent_runs": []}
+        elif path == "/api/done-collection": data = {"inventory": state.get('inventory'), "download": None, "login": None, "review": None, "inventory_complete": True, "connection_configured": True, "suggestions": []}
+        elif path == "/api/done-collection/start":
+            state['inventory'] = {'id': 55, 'status': 'running', 'current': 1, 'total': 10, 'pause_requested': False, 'last_error': None, 'active_item': None, 'failed': 0}
+            data = state['inventory']
+        elif path == "/api/done-collection/55/pause":
+            state['inventory']['status'] = 'paused'
+            data = state['inventory']
+        elif path == "/api/title-screening": data = {"plan": None}
+        elif path == "/api/title-screening/settings": data = {"spec": None, "history": [], "plan_id": None}
+        elif path == "/api/archive-classification/settings": data = {"spec": None, "history": []}
+        elif path == "/api/overview/online-audit": data = {"run": None, "items": [], "item_pagination": {"pages": 1, "total": 0}}
         elif path == "/api/policies": data = []
         elif path == "/api/simple-status":
             data = {"generated_at": None, "overall_status": "attention", "archive": summary, "markdown": summary,
                     "done": {}, "pending": {"status": "not_run", "headline": "等待首次扫描", "oa_pending_count": 1, "feishu_sent": 0, "feishu_failed": 0, "feishu_unknown": 1, "model_failed": 0, "model_fallback": 0},
                     "oa_activity": {"status": "unknown", "label": "合成测试", "detail": "未连接 OA", "heartbeat_at": None},
-                    "attention": [{"label": "归档异常", "severity": "error", "jump": "done", "filter": "attention"}], "local_delivery": {"available": False}}
+                    "attention": [{"label": "归档异常", "severity": "error", "jump": "done", "filter": "attention"}, {"label": "来源待复核", "severity": "warning", "jump": "markdown", "filter": "needs_review"}], "local_delivery": state.get('local_delivery', {"available": False})}
         elif path == "/api/done-archives":
             data = {"items": [], "total": 0, "metrics": {"oa_done_total": 0, "downloaded_items": 0, "verified_attachments": 0}}
         elif path == "/api/markdown-outputs":
             page = int(parse_qs(url.query).get("page", [1])[0])
             data = {"items": [{"id": page, "title": f"Synthetic page {page}", "source_type": "internal", "internal_category": "Synthetic", "markdown_count": 1, "delivery_status": "部分交付", "delivery": {"successful": 1, "expected": 2, "unsupported": 0, "failed": 1, "status": "partial"}}], "item_total": 105}
+            if state.get("batch_retry"):
+                data["items"] += [{**data["items"][0], "id": 11, "title": "Synthetic blocked"}]
+        elif path == "/api/markdown-outputs/items/1/retry":
+            data = {"enqueued": True}
+        elif path == "/api/markdown-outputs/items/11/retry":
+            status, data = 409, {"detail": "需要人工核对"}
         elif path == "/api/markdown-outputs/documents/17/content":
             data = {"text": "# Synthetic heading\n\nSynthetic paragraph\n\n- First\n- Second\n\n| Name | Value |\n| --- | --- |\n| Safe | 1 |\n\n<img src=x>", "truncated": False}
+            if state.get("preview_error"):
+                status, data = 503, {"detail": "合成预览暂不可读"}
         elif path == "/api/markdown-outputs/items/2/classification":
             state["classification_request"] = route.request.post_data_json
             data = {"status": "classified", "task_id": 91}
         elif path.startswith("/api/markdown-outputs/items/"):
             data = {"id": 2, "manifest_id": 42, "title": "Synthetic detail", "delivery_status": "部分交付", "delivery": {"status": "partial", "successful": 1, "expected": 2, "index_status": "success", "classification_status": "classified"}, "files": [], "documents": [{"id": 17, "name": "synthetic.md", "kind": "attachment", "relpath": "synthetic/synthetic.md", "status": "success", "engine": "synthetic", "error": None}], "tasks": [], "can_retry": True}
+            if state.get("attachment_diagnostic"):
+                data["files"] = [{"id": 8, "name": "synthetic.cad", "markdown_status": "暂不支持转换"}]
+                data["recovery"] = {"stage": "附件转换", "reason": "存在不支持的附件格式", "next_step": "确认格式后再处理。"}
+            if state.get("detail_error"):
+                status, data = 503, {"detail": "合成详情暂不可读"}
         elif path == "/api/done-archives/42":
             data = {"id": 2, "manifest_id": 42, "title": "Synthetic archive", "archive_status": "downloaded", "files": [], "documents": [], "tasks": [], "delivery": None}
         elif path == "/api/pending-notifications":
@@ -79,7 +175,7 @@ def ui(config_file):
             status, data = 404, {"detail": "Unexpected synthetic route"}
         route.fulfill(status=status, content_type="application/json", body=json.dumps(data, default=str), headers={"Set-Cookie": "oa_csrf=synthetic; Path=/; SameSite=Strict"})
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=True, executable_path=os.environ.get("OARADAR_TEST_CHROME", "/usr/bin/google-chrome"))
+        browser = launch_chromium(playwright)
         page = browser.new_page()
         errors = []
         page.on("pageerror", lambda error: errors.append(str(error)))
@@ -90,6 +186,21 @@ def ui(config_file):
             browser.close()
             server.shutdown(); server.server_close(); thread.join(timeout=3)
         assert errors == []
+
+
+@pytest.mark.parametrize('suspected',[False,True])
+def test_task_monitor_shows_live_queue_and_distinguishes_suspected_stall(ui,suspected):
+    page,url,_,state=ui
+    state['local_delivery']={'available':True,'live':True,'source':'pipeline','status':'blocked' if suspected else 'running',
+        'queued':66,'waiting_items':60,'running':1,'failed':0,'historical_failed':2,'member_checkpoints':20,
+        'stall_suspected':suspected,'updated_at':'2026-10-31T14:00:00+00:00','last_progress_at':'2026-10-31T14:00:00+00:00'}
+    page.goto(url+'#view=tasks')
+    card=page.locator('article.batch-progress')
+    expect(card).to_contain_text('待处理 66 条（60 个事项）')
+    expect(card).to_contain_text('当前压缩包已处理 20 个子文件')
+    expect(card).to_contain_text('历史失败记录 2 条')
+    if suspected:expect(card).to_contain_text('长时间没有新的子文件检查点')
+    else:expect(card).not_to_contain_text('当前队列已处理完')
 
 
 def test_settings_save_uses_patch_and_warns_about_restart(ui):
@@ -115,7 +226,7 @@ def test_slow_initial_response_shows_loading_instead_of_empty_data(ui, view):
     expect(page.get_by_text("没有符合条件的已办资料")).to_have_count(0)
     assert waiting
     waiting.pop().fallback()
-    expect(page.locator(".workflow-grid" if view == "overview" else ".done-page")).to_be_visible()
+    expect(page.locator(".core-flow" if view == "overview" else ".done-page")).to_be_visible()
 
 
 def test_markdown_paginates_resets_search_and_restores_url(ui):
@@ -167,7 +278,7 @@ def test_optional_local_auth_has_login_flow(ui):
     page.goto(url)
     page.get_by_label("访问令牌").fill("synthetic-token")
     page.get_by_role("button", name="登录", exact=True).click()
-    expect(page.get_by_role("heading", name="总览", exact=True)).to_be_visible()
+    expect(page.get_by_role("heading", name="工作台", exact=True)).to_be_visible()
     assert any(method == "POST" and path == "/api/auth/login" for method, path, _, _ in requests)
 
 
@@ -191,6 +302,7 @@ def test_mobile_navigation_and_table_scroll_stay_within_viewport(ui):
     expect(page.get_by_text("Synthetic page 1")).to_be_visible()
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
     page.get_by_title("打开导航").click()
+    page.get_by_role("navigation", name="一级导航").get_by_text("更多工具", exact=True).click()
     page.get_by_role("button", name="待办通知", exact=True).click()
     expect(page.get_by_text("Synthetic pending")).to_be_visible()
 
@@ -207,12 +319,70 @@ def test_markdown_preview_renders_document_safely_and_can_show_source(ui):
     dialog.get_by_role("button", name="查看源码").click()
     expect(dialog.locator("pre.markdown-preview")).to_contain_text("# Synthetic heading")
 
+
+def test_built_console_searches_real_archive_and_previews_local_markdown(live_console):
+    page, url, item_id, manifest_id = live_console
+    page.goto(url + "#view=search")
+    page.get_by_label("正文关键词").fill("Integration body marker")
+    page.get_by_text("按来源或标签筛选", exact=True).click()
+    page.get_by_label("搜索标签").fill("synthetic-tag")
+    page.get_by_role("button", name="检索", exact=True).click()
+    expect(page.get_by_text("Integration body marker", exact=True)).to_be_visible()
+    page.get_by_role("button", name="查看事项").click()
+    expect(page).to_have_url(f"{url}#view=markdown&item={item_id}")
+    dialog = page.get_by_role("dialog")
+    expect(dialog.get_by_role("heading", name="Synthetic report")).to_be_visible()
+    dialog.get_by_role("button", name="预览 正文").click()
+    expect(dialog.get_by_role("heading", name="Synthetic integration preview")).to_be_visible()
+    expect(dialog.get_by_text("Integration body marker")).to_be_visible()
+    dialog.get_by_role("button", name="查看原件归档").click()
+    expect(page).to_have_url(f"{url}#view=done&item={manifest_id}")
+    expect(page.get_by_role("dialog").get_by_text("synthetic.txt")).to_be_visible()
+    page.get_by_role("dialog").get_by_role("button", name="返回解析与来源").click()
+    expect(page).to_have_url(f"{url}#view=markdown&item={item_id}")
+    page.get_by_role("dialog").get_by_role("button", name="返回知识检索").click()
+    expect(page).to_have_url(url + "#view=search")
+    expect(page.get_by_label("搜索标签")).to_have_value("synthetic-tag")
+    expect(page.get_by_text("Integration body marker", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="查看事项")).to_be_focused()
+
+
+def test_partial_delivery_explains_the_affected_attachment_in_the_drawer(ui):
+    page, base, _, state = ui
+    state["attachment_diagnostic"] = True
+    page.goto(f"{base}#view=markdown&filter=partial&item=2")
+    drawer = page.get_by_role("dialog")
+    expect(drawer.get_by_role("region", name="处理原因和下一步")).to_contain_text("存在不支持的附件格式")
+    unfinished = drawer.get_by_role("region", name="尚未生成有效 Markdown 的附件")
+    expect(unfinished).to_contain_text("synthetic.cad")
+    expect(unfinished).to_contain_text("暂不支持转换")
+
+
+def test_detail_and_preview_recover_from_read_errors_and_restore_focus(ui):
+    page, url, _, state = ui
+    state.update(detail_error=True, preview_error=True)
+    page.goto(url + "#view=markdown&item=2")
+    dialog = page.get_by_role("dialog")
+    expect(dialog.get_by_role("alert")).to_contain_text("请求失败 (503)")
+    state["detail_error"] = False
+    dialog.get_by_role("button", name="重试读取详情").click()
+    preview = dialog.get_by_role("button", name="预览 正文")
+    preview.click()
+    expect(dialog.get_by_role("alert")).to_contain_text("请求失败 (503)")
+    state["preview_error"] = False
+    dialog.get_by_role("button", name="重试预览").click()
+    expect(dialog.get_by_role("heading", name="Synthetic heading")).to_be_visible()
+    dialog.get_by_role("button", name="收起预览").click()
+    expect(preview).to_be_focused()
+
 def test_markdown_category_filter_is_sent_to_server(ui):
     page, url, requests, _ = ui
     page.goto(url + "#view=markdown")
-    page.get_by_role("combobox", name="Markdown 状态或业务分类").select_option("category:04_财务资金与融资")
+    with page.expect_request(lambda request: '/api/markdown-outputs?' in request.url and 'category=EXTERNAL' in request.url):
+        page.get_by_text("更多筛选", exact=True).click()
+        page.get_by_role("combobox", name="Markdown 状态或来源分类").select_option("category:EXTERNAL")
     expect(page.get_by_text("Synthetic page 1")).to_be_visible()
-    assert any(q.get("category") == ["04_财务资金与融资"] for _, path, q, _ in requests if path == "/api/markdown-outputs")
+    assert any(q.get("category") == ["EXTERNAL"] for _, path, q, _ in requests if path == "/api/markdown-outputs")
 
 def test_manual_classification_submits_only_this_item_without_oa_access(ui):
     page, url, requests, state = ui
@@ -232,5 +402,124 @@ def test_model_advanced_parameters_are_collapsed_by_default(ui):
     page, url, _, _ = ui
     page.goto(url + "#view=settings")
     expect(page.get_by_text("最大输出")).not_to_be_visible()
+    page.get_by_text("本地模型连接与参数", exact=True).click()
     page.get_by_text("高级参数").first.click()
     expect(page.get_by_text("最大输出")).to_be_visible()
+
+
+def test_management_shortcut_and_clear_filter(ui):
+    page, url, requests, _ = ui
+    page.goto(url)
+    expect(page.locator(".overview-action").first).to_contain_text("建议优先 · 归档异常")
+    with page.expect_request(lambda request: '/api/markdown-outputs?' in request.url and 'status=needs_review' in request.url):
+        page.get_by_role('button', name='来源待复核 去处理').click()
+    expect(page.get_by_role('button', name='待复核', exact=True)).to_have_attribute('aria-pressed', 'true')
+    page.get_by_role('button', name='清除筛选', exact=True).click()
+    expect(page.get_by_role('button', name='全部', exact=True)).to_have_attribute('aria-pressed', 'true')
+    assert any(query.get('status') == ['needs_review'] for _, path, query, _ in requests if path == '/api/markdown-outputs')
+    page.get_by_role('button', name='返回工作台', exact=True).click()
+    expect(page).to_have_url(url)
+
+
+def test_idle_collection_is_collapsed_and_expands_on_request(ui):
+    page, url, _, _ = ui
+    page.goto(url + '#view=done')
+    expect(page.get_by_role('button', name='同步清单', exact=True)).not_to_be_visible()
+    page.get_by_role('navigation', name='一级导航').get_by_role('button', name='OA 采集').click()
+    expect(page.get_by_role('button', name='同步清单', exact=True)).to_be_visible()
+
+
+def test_task_monitor_reuses_workbench_status_during_navigation(ui):
+    page, url, requests, _ = ui
+    page.goto(url)
+    expect(page.get_by_role("navigation", name="资料工作流")).to_be_visible()
+    with page.expect_response(lambda response: "/api/schedule/status?" in response.url):
+        page.get_by_role("button", name="查看任务监控", exact=False).click()
+    expect(page.get_by_text("没有符合条件的运行记录。")).to_be_visible()
+    assert sum(path == "/api/simple-status" for _, path, _, _ in requests) == 1
+
+
+def test_mobile_menu_escape_restores_focus(ui):
+    page, url, _, _ = ui
+    page.set_viewport_size({'width': 390, 'height': 844})
+    page.goto(url + '#view=markdown')
+    menu = page.get_by_title('打开导航')
+    menu.click()
+    expect(menu).to_have_attribute('aria-expanded', 'true')
+    page.keyboard.press('Escape')
+    expect(menu).to_have_attribute('aria-expanded', 'false')
+    expect(menu).to_be_focused()
+
+
+def test_detail_keyboard_closes_and_restores_item_focus(ui):
+    page, url, _, _ = ui
+    page.goto(url + '#view=markdown')
+    item = page.get_by_role('button', name='Synthetic page 1', exact=False)
+    item.focus()
+    page.keyboard.press('Enter')
+    expect(page.get_by_role('dialog')).to_be_visible()
+    page.keyboard.press('Escape')
+    expect(page.get_by_role('dialog')).to_have_count(0)
+    expect(item).to_be_focused()
+
+
+def test_collection_start_and_pause_are_explicit_actions(ui):
+    page, url, requests, _ = ui
+    page.goto(url + '#view=collection')
+    page.get_by_role('button', name='同步清单', exact=True).click()
+    expect(page.get_by_role('progressbar', name='清单同步进度')).to_have_attribute('value', '1')
+    page.get_by_role('button', name='暂停', exact=True).click()
+    expect(page.get_by_role('button', name='继续 / 重试', exact=True)).to_be_visible()
+    posts = [(path, json.loads(body) if body else None) for method, path, _, body in requests if method == 'POST']
+    assert posts == [('/api/done-collection/start', {'operation': 'done_inventory'}), ('/api/done-collection/55/pause', None)]
+
+
+def test_batch_retry_keeps_blocked_rows_selected_and_reports_mixed_result(ui):
+    page, url, requests, state = ui
+    state["batch_retry"] = True
+    page.goto(url + "#view=markdown")
+    page.get_by_role("button", name="选择本页失败或部分交付").click()
+    page.get_by_role("button", name="批量重试 (2)").click()
+    feedback = page.get_by_role("status").filter(has_text="已提交")
+    expect(feedback).to_contain_text("已提交 1 项，已有任务 0 项，提交失败 1 项")
+    expect(feedback).to_contain_text("Synthetic blocked：需要人工核对")
+    expect(page.get_by_role("checkbox", name="选择重试 Synthetic blocked")).to_be_checked()
+    expect(page.get_by_role("checkbox", name="选择重试 Synthetic page 1")).not_to_be_checked()
+    assert [path for method, path, _, _ in requests if method == "POST"] == [
+        "/api/markdown-outputs/items/1/retry", "/api/markdown-outputs/items/11/retry",
+    ]
+
+
+def test_workbench_prioritizes_three_steps_and_collapses_secondary_tools(ui):
+    page, url, _, _ = ui
+    page.goto(f"{url}#view=overview")
+    steps = page.get_by_role("navigation", name="资料工作流")
+    expect(steps.get_by_role("button")).to_have_count(3)
+    nav = page.get_by_role("navigation", name="一级导航")
+    expect(nav.get_by_role("button", name="系统设置")).to_be_hidden()
+    nav.get_by_text("更多工具", exact=True).click()
+    expect(nav.get_by_role("button", name="系统设置")).to_be_visible()
+    expect(page.get_by_text("归档、交付与通知统计", exact=True)).to_have_count(0)
+
+
+def test_management_layout_at_desktop_and_mobile_sizes(ui, tmp_path):
+    page, url, _, _ = ui
+    destination = tmp_path
+    views = {"overview": "工作台", "collection": "OA 采集", "tasks": "任务监控", "screening": "附件筛选",
+             "pending": "待办通知", "done": "已办原件", "markdown": "解析与来源", "search": "知识检索", "settings": "系统设置"}
+    for width, label in [(1440, 'desktop'), (390, 'mobile')]:
+        page.set_viewport_size({'width': width, 'height': 1000 if width > 760 else 844})
+        page.goto(url)
+        for view, name in views.items():
+            if width < 760:
+                page.get_by_title("打开导航").click()
+            navigation = page.get_by_role("navigation", name="一级导航")
+            target = navigation.get_by_role("button", name=name, exact=True)
+            if view in {"tasks", "screening", "done", "pending", "settings"} and not target.is_visible():
+                navigation.get_by_text("更多工具", exact=True).click()
+            target.click()
+            expect(page).to_have_url(url + '#view=' + view)
+            expect(page.get_by_role("heading", level=1, name=name)).to_be_visible()
+            expect(page.locator('main.workspace section:visible, main.workspace details:visible').first).to_be_visible()
+            assert page.evaluate('document.documentElement.scrollWidth <= window.innerWidth'), (view, label)
+            page.screenshot(path=str(destination / f'{view}-{label}.png'), full_page=True)

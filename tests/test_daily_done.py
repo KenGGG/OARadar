@@ -9,7 +9,103 @@ from oa_knowledge.db.migrate import upgrade_database
 from oa_knowledge.db.models import OperationJob,OAManifestItem,OAItem,ArchivedFile,PipelineTask
 from oa_knowledge.daily_done import DailyDoneRunner,next_daily_run,daily_done_status
 
+
+def test_failed_audit_recovery_waits_for_daily_sync_and_never_resumes_manual_pause(runner):
+    import importlib.util
+    from pathlib import Path
+    from oa_knowledge.online_audit import start_audit
+    from oa_knowledge.db.models import OnlineAuditRun
+    spec = importlib.util.spec_from_file_location('synthetic_flow', Path('tools/maintain_done_flow.py'))
+    flow = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(flow)
+    identity = start_audit(runner.settings, inventory_only=True)['run_id']
+    with Session(runner.engine) as db:
+        run = db.get(OnlineAuditRun, identity)
+        run.status = 'failed'
+        operation = db.get(OperationJob, run.job_id)
+        operation.status = 'failed'
+        operation.last_error_code = 'worker_exception_TargetClosedError'
+        db.commit()
+    runner.state = {'phase': 'inventory'}
+    runner._save(NOW)
+    assert flow.maintain(runner.settings) == 'daily_sync_has_priority'
+    runner.state = {'phase': 'finished'}
+    runner._save(NOW)
+    assert flow.maintain(runner.settings) == 'existing_audit_resumed'
+    with Session(runner.engine) as db:
+        run = db.get(OnlineAuditRun, identity)
+        operation = db.get(OperationJob, run.job_id)
+        assert run.status == operation.status == 'queued'
+        assert json.loads(operation.parameters_json)['automatic_process_recoveries'] == 1
+        run.status = operation.status = 'paused'
+        db.commit()
+    assert flow.maintain(runner.settings) == 'no_transient_failure'
+
 NOW=datetime(2026,10,16,1,tzinfo=timezone.utc)
+
+
+def test_kenradar_receipts_use_its_environment_without_copying_credentials(monkeypatch):
+    from types import SimpleNamespace
+    from oa_knowledge.daily_done_report import KenRadarReceiptService
+    calls=[]
+    def run(command,**kwargs):
+        calls.append((command,kwargs));return SimpleNamespace(returncode=0,stdout=json.dumps({'status':'ready' if command[-1]=='check' else 'sent'}))
+    monkeypatch.setattr('oa_knowledge.daily_done_report.subprocess.run',run)
+    service=KenRadarReceiptService({'project_root':'D:/SyntheticKenRadar'})
+    assert service.runtime_state()=='ready'
+    assert service.send({'content':{'text':'count only'}}).status=='sent'
+    assert str(calls[0][1]['cwd'])=='D:\\SyntheticKenRadar' or str(calls[0][1]['cwd'])=='D:/SyntheticKenRadar'
+    assert 'count only' in calls[1][1]['input']
+    assert 'webhook' not in json.dumps({'project_root':'D:/SyntheticKenRadar'})
+
+
+def test_hermes_daily_receipt_uses_configured_feishu_target_and_preserves_unknown_outcome(monkeypatch):
+    from types import SimpleNamespace
+    from oa_knowledge.daily_done_report import HermesReceiptService
+    service=HermesReceiptService({'executable':'synthetic-hermes.exe','profile':'demo-profile','target':'feishu:synthetic'})
+    calls=[]
+    def run(command,**kwargs):
+        calls.append((command,kwargs));return SimpleNamespace(returncode=0)
+    monkeypatch.setattr('oa_knowledge.daily_done_report.subprocess.run',run)
+    assert service.send({'content':{'text':'发现新增事项：2 项'}}).status=='sent'
+    assert calls[0][0][-5:]==['--to','feishu:synthetic','--file','-','--quiet']
+    assert calls[0][1]['input']=='发现新增事项：2 项'
+    monkeypatch.setattr('oa_knowledge.daily_done_report.subprocess.run',lambda *a,**k:SimpleNamespace(returncode=1))
+    result=service.send({'content':{'text':'counts'}})
+    assert result.status=='unknown_outcome' and not result.retryable
+
+
+@pytest.mark.parametrize('outcome',['sent','unknown_outcome'])
+def test_daily_feishu_receipt_waits_for_delivery_counts_only_new_items_and_never_duplicates(runner,monkeypatch,outcome):
+    from oa_knowledge.daily_done_report import poll_daily_reports
+    from oa_knowledge.notifications.models import DeliveryResult
+    inventory=job(runner,'done_inventory','completed',{'keys':['synthetic-old','synthetic-new']})
+    download=job(runner,'done_download','completed')
+    state=dict(phase='finished',run_date='2026-10-16',inventory_job_id=inventory,download_job_id=download,baseline_keys=['synthetic-old'])
+    with Session(runner.engine) as db:
+        db.add(OAManifestItem(oa_item_key='synthetic-new',title='PRIVATE SYNTHETIC TITLE',list_page=1,processing_status='downloaded'))
+        db.add(OAItem(oa_item_key='synthetic-new',title='PRIVATE SYNTHETIC TITLE',source_channel='done'))
+        db.add(PipelineTask(queue_name='markdown_delivery',priority=10,logical_item_key='synthetic-new',stage='classify',status='local_queued',idempotency_key='receipt-test'))
+        db.commit()
+    sent=[]
+    class Service:
+        def __init__(self,settings):pass
+        def runtime_state(self):return 'ready'
+        def send(self,message):
+            sent.append(message);return DeliveryResult(outcome,False)
+    monkeypatch.setattr('oa_knowledge.daily_done_report.FeishuService',Service)
+    monkeypatch.setattr('oa_knowledge.daily_done_report.delivery_facts',lambda *args:dict(expected=2,successful=2,classification_status='classified'))
+    poll_daily_reports(runner.settings,runner.engine,state,NOW)
+    assert not sent
+    with Session(runner.engine) as db:
+        row=db.scalar(select(PipelineTask).where(PipelineTask.idempotency_key=='receipt-test'));row.status='completed';db.commit()
+    poll_daily_reports(runner.settings,runner.engine,state,NOW)
+    assert len(sent)==1
+    text=sent[0]['content']['text']
+    assert '发现新增事项：1 项' in text and '分类成功：1 项' in text and '成功 MD 附件：2/2 份' in text
+    assert 'PRIVATE' not in text and 'synthetic-new' not in text
+    poll_daily_reports(runner.settings,runner.engine,{},NOW+timedelta(days=1))
+    assert len(sent)==1
 
 
 @pytest.fixture
@@ -124,6 +220,68 @@ def test_paused_and_failed_inventory_never_start_download(runner,monkeypatch):
     assert runner.tick(now=NOW)['status']=='failed'
 
 
+def test_inventory_failure_retries_with_backoff_and_preserves_baseline(runner,monkeypatch):
+    identity=job(runner,'done_inventory','failed')
+    runner.state=dict(run_date=NOW.date().isoformat(),phase='finished',status='failed',
+        inventory_job_id=identity,baseline_keys=['synthetic-old'],baseline_file_id=12)
+    calls=[]
+    monkeypatch.setattr('oa_knowledge.daily_done.control_collection',lambda *args:calls.append(args))
+    monkeypatch.setattr('oa_knowledge.daily_done.start_collection',lambda *args:pytest.fail('must resume'))
+    for attempt,delay in enumerate((5,10,20)):
+        start=NOW+timedelta(hours=attempt)
+        runner.tick(now=start)
+        runner.state=json.loads(runner.path.read_text(encoding='utf8'))
+        runner.tick(now=start+timedelta(minutes=delay-1))
+        assert len(calls)==attempt
+        assert runner.tick(now=start+timedelta(minutes=delay))['status']=='syncing'
+        assert runner.state['baseline_keys']==['synthetic-old']
+        assert runner.state['baseline_file_id']==12
+        assert runner.state['inventory_retry_count']==attempt+1
+        runner.tick(now=start+timedelta(minutes=delay,seconds=30))
+        assert runner.state['status']=='failed'
+    runner.tick(now=NOW+timedelta(hours=4))
+    assert len(calls)==3
+
+
+def test_missing_inventory_record_does_not_block_tomorrow(runner,monkeypatch):
+    runner.state=dict(run_date=NOW.date().isoformat(),phase='inventory',inventory_job_id=9999)
+    assert runner.tick(now=NOW)['phase']=='finished'
+    monkeypatch.setattr('oa_knowledge.daily_done.start_collection',lambda *args:{'id':job(runner,'done_inventory')})
+    assert runner.tick(now=NOW+timedelta(days=1))['status']=='syncing'
+
+
+def test_failed_daily_cycle_reattaches_operator_resumed_inventory(runner):
+    identity=job(runner,'done_inventory','queued')
+    runner.state=dict(run_date=NOW.date().isoformat(),phase='finished',status='failed',inventory_job_id=identity)
+    assert runner.tick(now=NOW)['status']=='syncing'
+    assert runner.state['phase']=='inventory'
+
+
+def test_busy_oa_blocks_retry_without_consuming_attempt(runner,monkeypatch):
+    identity=job(runner,'done_inventory','failed')
+    runner.state=dict(run_date=NOW.date().isoformat(),phase='finished',status='failed',
+        inventory_job_id=identity,inventory_retry_at=NOW.isoformat())
+    def busy(*args):raise ValueError('synthetic busy')
+    monkeypatch.setattr('oa_knowledge.daily_done.control_collection',busy)
+    assert runner.tick(now=NOW)['status']=='failed'
+    assert runner.state.get('inventory_retry_count',0)==0
+
+
+def test_exhausted_retries_start_fresh_next_day(runner,monkeypatch):
+    identity=job(runner,'done_inventory','failed')
+    runner.state=dict(run_date=NOW.date().isoformat(),phase='finished',status='failed',
+        inventory_job_id=identity,inventory_retry_count=3,baseline_file_id=12)
+    calls=[]
+    monkeypatch.setattr('oa_knowledge.daily_done.start_collection',lambda *args:(calls.append(args) or {'id':job(runner,'done_inventory')}))
+    assert runner.tick(now=NOW)['status']=='failed'
+    assert not calls
+    state=runner.tick(now=NOW+timedelta(days=1))
+    assert state['status']=='syncing'
+    assert len(calls)==1
+    assert state['inventory_job_id']!=identity
+    assert 'inventory_retry_count' not in state
+
+
 def test_status_uses_controller_liveness_and_hides_private_baseline(runner,monkeypatch):
     runner.state={'baseline_keys':['done:synthetic-private'],'status':'auth_required'}
     runner._save(datetime.now(timezone.utc))
@@ -133,3 +291,59 @@ def test_status_uses_controller_liveness_and_hides_private_baseline(runner,monke
     assert 'baseline_keys'not in state
     monkeypatch.setattr('oa_knowledge.daily_done.process_running',lambda pid:False)
     assert not daily_done_status(runner.settings)['active']
+
+
+@pytest.mark.parametrize('outcome', ['sent', 'unknown_outcome'])
+def test_failure_receipt_survives_restart_and_recovery_then_sends_final(runner, monkeypatch, outcome):
+    from oa_knowledge.daily_done_report import poll_daily_reports
+    from oa_knowledge.notifications.models import DeliveryResult
+    inventory = job(runner, 'done_inventory', 'failed', {'keys': []}, progress_current=20, progress_total=100,
+                    last_error_code='PRIVATE SYNTHETIC ERROR')
+    state = dict(phase='finished', status='failed', run_date='2026-10-15', inventory_job_id=inventory,
+                 baseline_keys=[], last_error='PRIVATE SYNTHETIC ERROR')
+    sent = []
+    class Service:
+        def __init__(self, settings): pass
+        def runtime_state(self): return 'ready'
+        def send(self, message):
+            sent.append(message); return DeliveryResult(outcome, False)
+    monkeypatch.setattr('oa_knowledge.daily_done_report.FeishuService', Service)
+    poll_daily_reports(runner.settings, runner.engine, state, NOW)
+    poll_daily_reports(runner.settings, runner.engine, state, NOW)
+    assert len(sent) == 1
+    assert '20/100' in sent[0]['content']['text'] and 'PRIVATE' not in str(sent)
+    with Session(runner.engine) as db:
+        db.get(OperationJob, inventory).status = 'completed'; db.commit()
+    state.update(status='delivery_queued', download_job_id=job(runner, 'done_download', 'completed'))
+    poll_daily_reports(runner.settings, runner.engine, state, NOW)
+    poll_daily_reports(runner.settings, runner.engine, {}, NOW + timedelta(days=1))
+    assert len(sent) == 2 and '处理汇总' in sent[1]['content']['text']
+
+
+def test_resumed_previous_day_inventory_keeps_original_run_date(runner):
+    inventory = job(runner, 'done_inventory', 'completed', {'keys': []})
+    runner.state = dict(phase='finished', status='failed', run_date='2026-10-15',
+                        inventory_job_id=inventory, baseline_keys=[])
+    state = runner.tick(now=NOW)
+    assert state['phase'] == 'download' and state['run_date'] == '2026-10-15'
+
+
+
+def test_failure_alert_waits_for_channel_and_survives_next_run(runner, monkeypatch):
+    from oa_knowledge.daily_done_report import poll_daily_reports
+    from oa_knowledge.notifications.models import DeliveryResult
+    identity = job(runner, 'done_inventory', 'failed')
+    sent, ready = [], []
+    class Service:
+        def __init__(self, settings): pass
+        def runtime_state(self): return 'ready' if ready else 'missing_webhook'
+        def send(self, message):
+            sent.append(message); return DeliveryResult('sent', False)
+    monkeypatch.setattr('oa_knowledge.daily_done_report.FeishuService', Service)
+    poll_daily_reports(runner.settings, runner.engine, dict(inventory_job_id=identity, status='failed',
+                       phase='finished', run_date='2026-10-16'), NOW)
+    assert not sent
+    ready.append(True)
+    poll_daily_reports(runner.settings, runner.engine, {}, NOW + timedelta(days=1))
+    poll_daily_reports(runner.settings, runner.engine, {}, NOW + timedelta(days=1))
+    assert len(sent) == 1 and '同步异常' in sent[0]['content']['text']

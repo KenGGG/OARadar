@@ -3,8 +3,7 @@ import { ChevronRight, Download, Search } from "lucide-react"
 import type { SimpleDoneFilter, SimpleDoneItem, SimpleDoneState, SimpleDonePage } from "../types/simple-status"
 import { time } from "../App"
 import { WorkflowDrawer } from "./WorkflowDrawer"
-import { DoneCollectionPanel } from "./DoneCollectionPanel"
-import { TitleScreeningPanel } from "./TitleScreeningPanel"
+import { ManagementFilters } from "../components/ManagementFilters"
 
 type Tone = "good" | "warn" | "bad" | "neutral"
 
@@ -39,10 +38,15 @@ function originalLabel(row: SimpleDoneItem): string {
   if (row.pipeline_status === "no_attachment") return row.no_attachment_confirmed ? "已核验无附件" : "待核验无附件"
   return row.pipeline_status === "skipped" ? "已排除" : "待下载或核验"
 }
-export function SimpleDoneView({ rows, total, metrics, page, setPage, query, setQuery, filter, setFilter, selectedId, onSelect, refresh, onMarkdown }: {
+export function SimpleDoneView({ rows, total, metrics, page, setPage, query, setQuery, filter, setFilter, selectedId, onSelect, refresh, onCollection, onScreening, onMarkdown, onReturn, returnLabel, resultsPending = false }: {
+  resultsPending?: boolean
+  onReturn?: () => void
+  returnLabel?: string
   selectedId: number | null
   onSelect: (id: number | null) => void
   refresh: () => Promise<void>
+  onCollection: () => void
+  onScreening: () => void
   onMarkdown: (id: number) => void
   rows: SimpleDoneItem[]
   total: number
@@ -80,22 +84,26 @@ export function SimpleDoneView({ rows, total, metrics, page, setPage, query, set
   }
 
   return <section className="done-page">
-    <DoneCollectionPanel refresh={refresh}/>
-    <TitleScreeningPanel refresh={refresh} onSelect={onSelect}/>
     <div className="metrics compact-metrics">
       <div className="metric"><span>已办总数</span><strong>{metrics.oa_done_total.toLocaleString()}</strong></div>
       <div className="metric"><span>成功下载</span><strong>{metrics.downloaded_items.toLocaleString()}</strong></div>
       <div className="metric"><span>已验证附件</span><strong>{metrics.verified_attachments.toLocaleString()}</strong></div>
     </div>
+    <nav className="workflow-steps" aria-label="原件相关环节">
+      <button onClick={onCollection}>OA 采集</button>
+      <button onClick={onScreening}>附件筛选</button>
+    </nav>
     <div className="section-toolbar"><div><h2>已办资料</h2><p>查看已办原件的归档与校验结果，Markdown 交付单独追踪。</p></div>
-      <button className="export-button" onClick={exportCsv}><Download size={16}/>导出 CSV</button>
+      <button className="export-button" disabled={resultsPending} onClick={exportCsv}><Download size={16}/>导出 CSV</button>
     </div>
     <div className="filter-row">
-      <label className="search"><Search size={17}/><input value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索事项标题"/></label>
-      <select value={filter} onChange={e => setFilter(e.target.value as SimpleDoneFilter | "")}>
+      <label className="search"><Search size={17}/><input aria-label="搜索已办事项" value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索事项标题"/></label>
+      <select aria-label="已办状态" value={filter} onChange={e => setFilter(e.target.value as SimpleDoneFilter | "")}>
         {DONE_FILTERS.map(f => <option key={f.key} value={f.key}>{f.label}</option>)}
       </select>
     </div>
+    <ManagementFilters resultsPending={resultsPending} choices={[["", "全部"], ["attention", "需要处理"], ["waiting_download", "待下载"], ["completed", "已完成"]]} filter={filter} onFilter={value => setFilter(value as SimpleDoneFilter | "")} total={total} query={query} onClear={() => { setQuery(""); setFilter("") }}/>
+    {!resultsPending && <>
     <div className="table-wrap done-table-wrap"><table style={{ minWidth: 920 }}><thead><tr>
       <th className="title-col">事项标题</th>
       <th>发起人</th>
@@ -107,8 +115,8 @@ export function SimpleDoneView({ rows, total, metrics, page, setPage, query, set
       <th aria-label="操作"/>
     </tr></thead><tbody>
       {rows.map(row => (
-        <tr key={row.id} onClick={() => onSelect(row.id)} tabIndex={0} onKeyDown={e => e.key === "Enter" && onSelect(row.id)}>
-          <td className="title-cell"><strong>{row.title}</strong></td>
+        <tr key={row.id} onClick={() => onSelect(row.id)}>
+          <td className="title-cell"><button className="row-open" onClick={event => { event.stopPropagation(); onSelect(row.id) }}><strong>{row.title}</strong><span className="sr-only">，查看原件详情</span><small className="mobile-row-status">{row.simple_status_label}</small></button></td>
           <td>{row.sender || "-"}</td>
           <td className="nowrap">{time(row.initiated_at)}</td>
           <td className="nowrap">{row.completed_at ? time(row.completed_at) : row.completed_at_text || "-"}</td>
@@ -134,6 +142,7 @@ export function SimpleDoneView({ rows, total, metrics, page, setPage, query, set
       <button disabled={page >= pages} onClick={() => goToPage(pages)}>末页</button>
       <button disabled={page >= pages} onClick={() => goToPage(page + 1)}>下一页</button>
     </div>
-    {selectedId !== null && <WorkflowDrawer key={selectedId} kind="done" id={selectedId} close={() => onSelect(null)} refresh={refresh} onRelated={onMarkdown}/>}
+    </>}
+    {selectedId !== null && <WorkflowDrawer key={selectedId} kind="done" id={selectedId} close={() => onSelect(null)} refresh={refresh} onRelated={onMarkdown} onReturn={onReturn} returnLabel={returnLabel}/>}
   </section>
 }

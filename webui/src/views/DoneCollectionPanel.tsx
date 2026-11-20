@@ -1,5 +1,7 @@
+import { api, postApi } from "../lib/api"
 import { useEffect, useState } from "react"
-import { api, postApi } from "../App"
+import { pollDelay } from "../lib/polling"
+
 
 type Job = { id: number; status: string; current: number; total: number | null;
   pause_requested: boolean; last_error: string | null; active_item: string | null; failed: number; deferred?: number }
@@ -10,28 +12,34 @@ const LABELS: Record<string, string> = { queued: "等待执行", running: "执�
   auth_required: "需要登录", completed: "已完成", failed: "需要重试" }
 const RESUMABLE = ["paused", "auth_required", "failed"]
 
-export function DoneCollectionPanel({ refresh }: { refresh: () => Promise<void> }) {
+export function DoneCollectionPanel({ refresh, initiallyExpanded = false }: { refresh: () => Promise<void>; initiallyExpanded?: boolean }) {
   const [state, setState] = useState<State | null>(null)
   const [error, setError] = useState("")
   const [message, setMessage] = useState("")
   const [busy, setBusy] = useState(false)
+  const [expanded, setExpanded] = useState(initiallyExpanded)
+  const running = [state?.inventory, state?.download, state?.login, state?.review].some(job => job && ["running", "queued"].includes(job.status))
   useEffect(() => {
     let live = true
+    let timer: number
+    let failures = 0
     const poll = async () => {
-      try { const result = await api<State>("/api/done-collection"); if (live) setState(result) }
-      catch (reason) { if (live) setError(String(reason)) }
+      if (!document.hidden) {
+        try { const result = await api<State>("/api/done-collection"); if (live) { setState(result); setError(""); failures = 0 } }
+        catch (reason) { if (live) { failures++; setError(reason instanceof Error ? reason.message : "采集状态读取失败") } }
+      }
+      if (live) timer = window.setTimeout(() => void poll(), pollDelay(running, failures))
     }
     void poll()
-    const timer = window.setInterval(() => { void poll() }, 3000)
-    return () => { live = false; window.clearInterval(timer) }
-  }, [])
+    return () => { live = false; window.clearTimeout(timer) }
+  }, [running])
   const action = async (path: string, body?: object, success?: string) => {
     setBusy(true); setError(""); setMessage("")
     try { await postApi(path, body); if (success) setMessage(success); setState(await api<State>("/api/done-collection")); await refresh() }
     catch (reason) { setError(reason instanceof Error ? reason.message : "操作失败") }
     finally { setBusy(false) }
   }
-  const running = [state?.inventory, state?.download, state?.login, state?.review].some(job => job && ["running", "queued"].includes(job.status))
+  useEffect(() => { if (running) setExpanded(true) }, [running])
   const runJob = (job: Job | null, operation: string) => job && RESUMABLE.includes(job.status)
     ? action(`/api/done-collection/${job.id}/resume`) : action("/api/done-collection/start", { operation })
   const taskRow = (job: Job | null, title: string, operation: string, blocked = false) => {
@@ -51,13 +59,16 @@ export function DoneCollectionPanel({ refresh }: { refresh: () => Promise<void> 
       {!!job?.failed && job.failed > (job.deferred || 0) && <p className="collection-task-detail">另有 {job.failed - (job.deferred || 0)} 项下载失败，可继续重试。</p>}
     </div>
   }
-  return <section className="collection-panel">
-    <div className="collection-title"><h2>全量采集</h2><span className="collection-note">先同步清单，再下载原件；中断后可继续。</span></div>
+  return <details className="collection-panel collection-management" open={expanded} onToggle={event => setExpanded(event.currentTarget.open)}>
+    <summary><strong>采集任务管理</strong><span>{running ? "任务执行中 · 展开查看进度" : "同步清单 · 下载原件 · 浏览器登录"}</span></summary>
+    <div className="collection-management-body">
+    <div className="collection-title"><h2>采集控制</h2><span className="collection-note">先同步清单，再下载原件；中断后可继续。</span></div>
     {state && !state.connection_configured && <p className="collection-note" role="status">请先填写项目根目录的 .env 中的 OA_BASE_URL，保存后刷新页面。</p>}
     {error && <p className="collection-error" role="alert">{error}</p>}
     {message && <p role="status">{message}</p>}
     {taskRow(state?.inventory || null, "清单同步", "done_inventory")}
     {taskRow(state?.download || null, "原件下载", "done_download", !state?.inventory_complete)}
+    {state?.connection_configured && !state.inventory_complete && <p className="collection-note">先完成清单同步，再开始下载原件。</p>}
     <div className="collection-options">
       <div className="collection-browser-login">
         <button type="button" disabled={busy || running || !state?.connection_configured} onClick={() => void runJob(state?.login || null, "done_login")}>打开浏览器登录</button>
@@ -66,5 +77,6 @@ export function DoneCollectionPanel({ refresh }: { refresh: () => Promise<void> 
         {state?.login?.last_error && <p role="alert">{state.login.last_error}</p>}
       </div>
     </div>
-  </section>
+    </div>
+  </details>
 }

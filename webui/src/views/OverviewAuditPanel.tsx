@@ -1,6 +1,7 @@
+import { api, postApi } from "../lib/api"
 import { useEffect, useState } from "react"
 import { ArrowRight, CircleAlert, ShieldCheck } from "lucide-react"
-import { api, postApi, time } from "../App"
+import { time } from "../App"
 
 type Filter = "review" | "access_failed" | "missing_download" | "historical_retained"
 type Audit = {
@@ -12,8 +13,8 @@ type Audit = {
 const STATES: Record<string, string> = { queued: "等待核验", running: "逐项核验中", completed: "本轮核验已结束", paused: "核验已暂停", pause_requested: "正在暂停", failed: "核验中断" }
 const FILTERS: { key: Filter; label: string; guidance: string }[] = [
   { key: "review", label: "需人工确认", guidance: "打开对应事项，核对附件名称与数量。数量相同但标识变化，也需要确认；暂不据此删除本地文件。" },
-  { key: "access_failed", label: "访问失败", guidance: "先确认浏览器仍能登录 OA，再打开失败事项检查访问权限和页面是否正常。访问失败不能认定为没有附件。" },
-  { key: "missing_download", label: "待补下载", guidance: "系统已发现缺失原件并安排补下载。查看归档详情确认结果；仍未补齐时，再尝试从 OA 手动下载。" },
+  { key: "access_failed", label: "在线读取待核实", guidance: "可能是页面未读取、控件映射歧义或访问问题。这不表示下载失败；请分别查看在线识别结果与本地已有原件。" },
+  { key: "missing_download", label: "数量差异待核实", guidance: "数量不同可能是缺件，也可能是重复显示入口。先核对真实附件清单，只对确认缺少的文件补下载。" },
   { key: "historical_retained", label: "历史保留", guidance: "本地文件数多于线上当前附件数，可能是历史版本。请先核实来源，保留文件直至确认可以清理。" },
 ]
 export function OverviewAuditPanel({ onOpen }: { onOpen: (id: number | null) => void }) {
@@ -64,7 +65,7 @@ export function OverviewAuditPanel({ onOpen }: { onOpen: (id: number | null) => 
         {data?.items.length ? <details className="overview-issue-details" key={filter}><summary>查看 {data.item_pagination.total} 项具体事项</summary><div className="overview-issue-list">{data.items.map(item => <div className="overview-issue" key={item.id}><div><strong>{item.title || "未命名事项"}</strong><span>线上附件 {item.recognized_attachments ?? "未读取"} · 本地原件 {item.downloaded_attachments}</span></div><button className="simple-link" onClick={() => onOpen(item.archive_item_id ?? null)}>{item.archive_item_id ? "查看事项" : "查看已办"}<ArrowRight size={14}/></button></div>)}</div>
           {data.item_pagination.pages > 1 && <div className="pagination overview-pagination"><span>共 {data.item_pagination.total} 项 · 第 {page} / {data.item_pagination.pages} 页</span><button disabled={page <= 1} onClick={() => setPage(value => value - 1)}>上一页</button><button disabled={page >= data.item_pagination.pages} onClick={() => setPage(value => value + 1)}>下一页</button></div>}
         </details> : <p className="overview-empty">当前已核验范围内暂无此类事项。</p>}
-      </> : data && <p className="overview-empty">暂无在线核验记录。归档与交付异常仍会显示在下方处理清单。</p>}
+      </> : data && <p className="overview-empty">暂无在线核验记录。归档与交付异常请查看上方处理清单。</p>}
       {updated && <p className="overview-updated-at">状态更新：{time(updated)} · 每 10 秒自动读取</p>}
     </div>
   </article>

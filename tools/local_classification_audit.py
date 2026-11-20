@@ -169,9 +169,18 @@ def load_documents(item, selected=None):
             actual = hashlib.sha256(raw).hexdigest()
             if e['markdown_sha256'] and actual != e['markdown_sha256']:
                 issues.append('markdown_hash_changed')
+                continue
             text = raw.decode('utf-8-sig').strip()
             # Remove generated metadata, so historic directory labels aren't semantic evidence.
             text = re.sub(r'\A---\s*\n.*?\n---\s*\n', '', text, count=1, flags=re.S)
+            # Legacy exports wrap the source in paths and generated titles.
+            # Those fields can contain old classification labels and must not
+            # become document evidence or model quotations.
+            if re.search(r'^> \[!info\] 来源信息\s*$', text, flags=re.M):
+                section = re.search(r'^## 文档内容\s*\n', text, flags=re.M)
+                if section:
+                    text = text[section.end():]
+                    text = re.split(r'^## 转换说明\s*$', text, maxsplit=1, flags=re.M)[0].strip()
             if not text:
                 issues.append('empty_markdown')
             else:
@@ -187,7 +196,7 @@ def load_documents(item, selected=None):
     return docs, sorted(set(issues))
 
 
-def primary_candidates(item):
+def primary_candidates(item, *, allow_model=True):
     """Rank metadata only; do not read auxiliary Markdown to select a main file."""
     def normal(value):
         value = re.sub(r'\.(?:md|pdf|docx?|wps|ofd)$', '', value, flags=re.I)
@@ -201,7 +210,7 @@ def primary_candidates(item):
         normalized = normal(name)
         value = 0
         reasons = []
-        if source_constraint(item) and '内部事项呈批表' in name:
+        if oa_form_kind(item['title']) == 'internal_approval' and '内部事项呈批表' in name:
             value += 2000
             reasons.append('内部呈批事项优先选自身呈批表')
         if export.get('source_role') == 'official_body':
@@ -226,11 +235,24 @@ def primary_candidates(item):
         return value, reasons
 
     ranked = sorted(candidates, key=lambda e: (-score(e)[0], str(e['id'])))
+    # Duplicate exports of the same bytes and role are one piece of evidence.
+    # Keep the best metadata match; missing hashes never establish identity.
+    unique, seen = [], set()
+    for export in ranked:
+        fingerprint = (export.get('markdown_sha256'), export.get('source_role'))
+        if fingerprint[0] and fingerprint in seen:
+            continue
+        unique.append(export)
+        if fingerprint[0]:
+            seen.add(fingerprint)
+    ranked = unique
     if not ranked:
         return [], '无成功MD', False
     best, reasons = score(ranked[0])
     conflict = len(ranked) > 1 and score(ranked[1])[0] == best
     if best <= 0 or conflict:
+        if not allow_model:
+            return ranked, '主文候选证据不足或并列', True
         # The model sees names/roles only here, never all attachment bodies.
         choices = [{'id': str(e['id']), 'name': e.get('source_name') or Path(e['markdown_relpath']).name,
                     'role': e.get('source_role', '')} for e in ranked[:40]]

@@ -169,9 +169,9 @@ def word_to_pdf(file_path: Path, output_dir: Path) -> Path:
         shutil.copyfile(file_path, source)
         command = [executable, f'-env:UserInstallation={(temporary / "profile").as_uri()}',
                    '--headless', '--norestore', '--convert-to', 'pdf:writer_pdf_Export',
-                   '--outdir', str(output_dir), str(source)]
+                   '--outdir', str(temporary), str(source)]
         completed = _run_office_process(command, timeout=180)
-        pdf = output_dir / 'document.pdf'
+        pdf = temporary / 'document.pdf'
         if completed.returncode or not pdf.is_file():
             raise RuntimeError('word_pdf_conversion_failed:' + (completed.stderr or completed.stdout)[-500:])
         with fitz.open(pdf) as document:
@@ -187,7 +187,14 @@ def word_to_pdf(file_path: Path, output_dir: Path) -> Path:
         else:
             normalized = source
         restore_scan_pages(normalized, pdf)
-        return pdf
+        # Convert into a fresh staging directory, never over a stale/locked
+        # document.pdf left by a failed attempt. Publish only verified output.
+        from oa_knowledge.archive.writer import atomic_commit
+        destination = atomic_commit(pdf, output_dir, 'document.pdf')
+        layout = pdf.with_name('word-layout.pdf')
+        if layout.is_file():
+            atomic_commit(layout, output_dir, 'word-layout.pdf')
+        return destination
 
 
 def libreoffice_engine_version() -> str:
@@ -231,21 +238,29 @@ def parse_with_libreoffice(
                                   profile_version=profile_version, parse_method='ocr')
         restore_terminal_text(pdf, result.output_path)
         # Keep the converted PDF beside the product for page-level verification.
-        shutil.copy2(pdf, result.output_path.parent / 'word-source.pdf')
+        pdf.replace(result.output_path.parent / 'word-source.pdf')
         if pdf.with_name('word-layout.pdf').exists():
-            shutil.copy2(pdf.with_name('word-layout.pdf'), result.output_path.parent / 'word-layout.pdf')
+            pdf.with_name('word-layout.pdf').replace(result.output_path.parent / 'word-layout.pdf')
         return replace(result, engine='libreoffice', engine_version=libreoffice_engine_version())
     if detect_format(file_path).actual_file_type in {'ppt','pptx'}:
         if settings is None or output_dir is None:raise ValueError('presentation_pdf_requires_settings_and_output')
         from oa_knowledge.parsers.mineru_parser import parse_with_mineru
-        output_dir=Path(output_dir).resolve();temporary=output_dir/'presentation-input';temporary.mkdir(parents=True,exist_ok=True)
-        kind=detect_format(file_path).actual_file_type
-        source=temporary/f'document.{kind}';shutil.copyfile(file_path,source)
-        command=[executable,f'-env:UserInstallation={(temporary/"profile").as_uri()}','--headless','--norestore',
-                 '--convert-to','pdf:impress_pdf_Export','--outdir',str(temporary),str(source)]
-        completed=_run_office_process(command,timeout=180);pdf=temporary/'document.pdf'
-        if completed.returncode or not pdf.is_file():raise RuntimeError('presentation_pdf_conversion_failed')
-        result=parse_with_mineru(pdf,settings,output_dir/'ocr',profile_version=profile_version,parse_method='ocr')
+        output_dir = Path(output_dir).resolve()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='presentation-', dir=output_dir) as temp:
+            temporary = Path(temp)
+            kind = detect_format(file_path).actual_file_type
+            source = temporary / f'document.{kind}'
+            shutil.copyfile(file_path, source)
+            command = [executable, f'-env:UserInstallation={(temporary/"profile").as_uri()}',
+                       '--headless', '--norestore', '--convert-to', 'pdf:impress_pdf_Export',
+                       '--outdir', str(temporary), str(source)]
+            completed = _run_office_process(command, timeout=180)
+            pdf = temporary / 'document.pdf'
+            if completed.returncode or not pdf.is_file():
+                raise RuntimeError('presentation_pdf_conversion_failed')
+            result = parse_with_mineru(pdf, settings, output_dir / 'ocr',
+                                       profile_version=profile_version, parse_method='ocr')
         return replace(result,engine='libreoffice',engine_version=libreoffice_engine_version())
     from oa_knowledge.parsers.markitdown_parser import parse_with_markitdown
 

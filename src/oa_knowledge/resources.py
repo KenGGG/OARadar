@@ -9,6 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from oa_knowledge.db.models import ResourceLease
+from oa_knowledge.db.engine import begin_immediate
 
 
 def _utcnow() -> datetime:
@@ -25,6 +26,7 @@ class ResourceCoordinator:
         now = _utcnow()
         resource_key = "local_gpu" if uses_local_gpu else resource_kind
         with Session(self.engine) as session:
+            begin_immediate(session)
             session.execute(
                 delete(ResourceLease).where(
                     ResourceLease.resource_key == resource_key,
@@ -50,6 +52,7 @@ class ResourceCoordinator:
     def heartbeat(self, lease_id: int, owner_id: str, *, ttl_seconds: int) -> bool:
         now = _utcnow()
         with Session(self.engine) as session:
+            begin_immediate(session)
             result = session.execute(
                 update(ResourceLease)
                 .where(ResourceLease.id == lease_id, ResourceLease.owner_id == owner_id)
@@ -60,6 +63,7 @@ class ResourceCoordinator:
 
     def release(self, lease_id: int, owner_id: str) -> bool:
         with Session(self.engine) as session:
+            begin_immediate(session)
             result = session.execute(
                 delete(ResourceLease).where(ResourceLease.id == lease_id, ResourceLease.owner_id == owner_id)
             )
@@ -75,6 +79,7 @@ class ResourceCoordinator:
     def recover_dead_owners(self, owner_alive) -> int:
         """Remove only leases tied to worker PIDs that no longer exist."""
         with Session(self.engine) as session:
+            begin_immediate(session)
             rows = session.scalars(select(ResourceLease)).all()
             dead = [row.id for row in rows if row.owner_id.startswith("worker-") and not owner_alive(row.owner_id.split(":", 1)[0])]
             if dead:

@@ -4,7 +4,7 @@
 
 OARadar 是本地优先、只读访问 OA 的个人工作台，稳定运行三条自动化：待办通知、已办永久归档与 Source Markdown 交付；不会写入 llm_wiki 的 `wiki/` 目录。
 
-本仓库仅包含应用代码和合成测试夹具。OA 地址、凭据、业务记录、附件、浏览器状态、数据库、日志和生成的知识内容均保留在操作人员本机。
+本仓库仅包含应用代码和合成测试夹具。OA 地址、凭据、业务记录、附件、浏览器状态、数据库、日志和生成资料不进入仓库。原件与资料库保存在本机；飞书通知与显式授权的待办代理按配置发送必要内容。
 
 ## 安全模型
 
@@ -14,7 +14,7 @@ OARadar 是本地优先、只读访问 OA 的个人工作台，稳定运行三�
 - 浏览器配置文件、Cookie、快照、下载文件、数据库、日志和本地配置均不会进入 Git。
 - 容器树最多遍历 10 层；如仍有子节点，将事项加入 `depth_limit_reached` 队列，且不会错误报告为完成。
 - 测试只使用合成或不可逆脱敏的夹具。
-- OA 派生内容只允许发送到回环地址上的 Ollama `qwen3.5:9b`；远程模型端点会被拒绝。
+- 默认模型处理使用回环地址上的 Ollama `qwen3.5:9b`。只有待办摘要可通过显式启用的 `pending_proxy` 发送到操作者授权的 OpenAI 兼容代理；代理会收到摘要证据，密钥仅从本机环境变量读取。解析与来源分类不使用该代理。
 
 完整的公开仓库边界见 [安全文档](docs/security.md)。
 
@@ -53,7 +53,7 @@ uv run oa rebuild-markdown --config config.yaml
 uv run oa markdown-status --config config.yaml
 ```
 
-默认原始归档目录为 `data/archive/raw/oa/`。Markdown 只写入 `data/workspace/raw/sources/oa/`，保持原目录结构，并在原文件名后追加 `.md`（例如 `报告.pdf` 转换为 `报告.pdf.md`）。详见 [llm_wiki 与 Obsidian 集成指南](docs/llm-wiki-obsidian-integration.md)。
+原件保存在配置的 `data_root/originals/`，状态与解析缓存采用独立运行目录。Markdown 写入配置的 `workspace_root/source_markdown_dir`。启用五类来源资料库时，按本公司、集团、外部机构、刊物学习资料、待确认组织事项目录；未启用时使用原件镜像路径。每个附件保留原扩展名并追加 `.md`（例如 `报告.pdf.md`），图片放在同名 `.assets` 目录。详见 [llm_wiki 与 Obsidian 集成指南](docs/llm-wiki-obsidian-integration.md)。
 
 启动仅监听回环地址的 Web 控制台：
 
@@ -61,12 +61,15 @@ uv run oa markdown-status --config config.yaml
 uv run oa web --config config.yaml
 ```
 
-Web 控制台一级导航固定为「总览 / 待办通知 / 已办资料 / Markdown 输出 / 系统设置」。待办是短生命周期数据：飞书确认成功后清理业务内容，只保留去重事实；已办归档只证明原件完整；Markdown 交付独立从有效 ParseArtifact 发布 Source Markdown，并为每个事项生成一个 `_index.md`。Curated、治理、审计、Review、Policy 和 Backfill 仅保留历史代码/数据兼容，不再进入 V2 生产链。所有 OA 交互严格只读。
+Web 控制台一级导航固定为「总览 / 待办通知 / 已办资料 / Markdown 输出 / 系统设置」。待办是短生命周期数据：飞书确认成功后清理业务内容，只保留去重事实；已办归档只证明原件完整；Markdown 交付独立从有效 ParseArtifact 发布 Source Markdown，，是否生成事项 `_index.md` 由当前分类方案的 `delivery.attachments_only` 决定。Curated、旧 Review 和 Backfill 主要保留历史兼容；在线附件核验、下载筛选与分类规则仍有当前页面入口。所有 OA 交互严格只读。
 
 判定口径（重要）：
 
-- “已完成”必须同时满足**原件已验证 + 事项 `_index.md` 已交付**；分类只更新 Frontmatter，不移动归档或 Markdown 路径。
-- 待办每小时 05 分检查；夜间全量扫描每日 23:30。
+- 原件完整与 Markdown 完整交付分别统计。交付要求附件全部成功、来源状态符合要求、原件核验通过或明确确认无附件；`attachments_only` 模式不要求 `_index.md`，无附件事项不生成空目录。其他模式还要求事项索引成功。分类可调整 Markdown 派生目录，原件保留原位。
+- 系统包含每小时增量、夜间全量与每日已办同步机制；实际启用状态、时间及下次运行以本机配置和后台服务状态为准。每日已办默认时间为本地 02:00。
+  每日清单同步失败后，当天最多自动重试 3 次，等待时间依次为 5、10、20 分钟；继续使用原任务及交付基线，完整核对清单后才启动下载。手动暂停的任务不会被自动恢复，重试耗尽不影响次日调度。
+  桌面清单或下载任务保有有效预约时，普通后台 worker 会在任务之间让出执行机会，避免核验和实时采集持续占用浏览器；独立的本地交付 worker 继续转换文件。
+  每日新增事项的下载、转换和分类任务结束后，可通过本机 KenRadar 已配置的飞书通道发送数量汇总（路由保存在私有 `runtime_root/daily-report-settings.json`）。消息列明新增、下载成功、完整 MD 化、分类成功、排除及未完成数量，不发送 OA 标题、正文或附件。跨天等待结果，未知发送结果不自动重发；两个调度入口通过共享锁避免重复投递。
 - 模型“确定性兜底”**不等于**“模型成功”：兜底计数单独展示，不计入 qwen 成功数。
 - 复杂诊断位于「系统设置 → 高级维护」；OA 正文、附件名与凭据不出现在默认页面。
 
@@ -76,7 +79,7 @@ Web 控制台一级导航固定为「总览 / 待办通知 / 已办资料 / Mark
 
 ## 按发起时间归档
 
-已办事项的原始文件与 Markdown 镜像统一按 OA“发起时间”保存为
+未启用来源资料库时，已办归档与 Markdown 镜像按 OA“发起时间”组织为
 `raw/done/YYYY/MM/<事项>`。审计页的“发起时间归档校准”可查看并控制历史目录迁移；
 若 OA 确实没有发起时间，事项会进入 `raw/done/unknown/`，系统不会用办结时间或采集时间
 冒充发起时间。校准仅移动本地文件并更新索引，不会修改 OA 记录，也不会重新转换已成功的
@@ -90,7 +93,7 @@ Markdown 内容。
 docker compose -f mineru/docker-compose.yaml up -d --build mineru-api
 ```
 
-待办摘要在启用本地模型时使用 Ollama，关闭或失败时使用确定性规则兜底。新附件 Markdown 只允许从 active ParseArtifact 发布，发布时不会重新解析原件。
+待办摘要优先使用显式启用的 `pending_proxy`，否则使用已启用的本地 Ollama；关闭模型或重试耗尽时使用确定性规则兜底。代理使用 `/v1/chat/completions`，模型可设为 `auto` 或 `auto:fast`，配置见 `config.example.yaml`；密钥填入被 Git 忽略的 `.env` 中 `PENDING_PROXY_API_KEY`。代理授权仅覆盖待办证据，不发送浏览器状态或凭据。新附件 Markdown 只允许从 active ParseArtifact 发布，发布时不会重新解析原件。
 
 ## 开发
 
@@ -128,3 +131,11 @@ MIT License，详见 [LICENSE](LICENSE)。
 ## 本机 OA 连接配置
 
 复制 `.env.example` 为 `.env`，填写 `OA_BASE_URL`（协议、主机和可选端口）。默认路径适用于致远 OA，其他路径可在同一文件调整。`.env` 不会纳入 Git，示例文件只使用保留域名。密码在网页折叠的“登录账号”中保存到 Windows 凭据管理器。已办总数在每次同步时自动读取，后续新增事项可再次更新清单。
+
+## 异常恢复与历史分类优化
+
+事项详情提供当前阶段、阻塞原因与下一步；原件重试走只读采集，Markdown 重试只走本地交付。系统设置的后台服务面板汇总桌面进程与 systemd 服务；缺少心跳显示待确认，不推测为运行正常。
+
+本地交付 Worker 空闲时每分钟检查一次历史分类输入，每批最多评估 25 项。算法 `CLASSIFIER_REVISION`、方案、事项元数据或该事项解析证据改变才重新评估；只把明确减少待确认或补全来源信息的结果加入本地分类交付队列。不重新下载或解析原件，不覆盖人工锁定或人工意见，已确定来源的冲突只计入报告。未变化结果通过检查点跳过。规则统计不等于准确率，应结合合成回归与人工留出样本核实；后台面板展示本轮和累计改善、保留、冲突及失败数量。
+
+页面搜索防抖 350 毫秒；主列表按运行状态每 5—15 秒刷新，失败时最多退避到 60 秒，后台页面不主动轮询。算法代码更新后必须同步更新 `CLASSIFIER_REVISION`，并重启本地交付 Worker；配置变更需重启相应服务。

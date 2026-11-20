@@ -109,7 +109,7 @@ mineru:
   model_source: local
   output_content_list: true
 
-# Local Ollama text model. OA-derived text must never use a remote endpoint.
+# Local Ollama model for general enrichment and classification.
 llm:
   enabled: false
   active_provider: ollama
@@ -136,3 +136,13 @@ llm:
   context_window_fallback: 8192
   context_window_cap: 131072
   context_safety_margin: 1024
+
+# Optional authorized Pending-summary proxy. Enabling sends Pending evidence.
+pending_proxy:
+  enabled: false
+  base_url: http://127.0.0.1:3001/v1
+  api_key_env: PENDING_PROXY_API_KEY
+  model: auto
+  timeout_seconds: 180
+  max_tokens: 2048
+  context_window: 16384

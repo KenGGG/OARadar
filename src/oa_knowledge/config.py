@@ -8,7 +8,7 @@ from urllib.parse import urlparse
 
 import yaml
 from dotenv import dotenv_values
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, SecretStr, field_validator, model_validator
 
 # Keys whose presence in YAML means a plaintext credential is being stored inline.
 # Credentials must come from environment variables instead (see AGENTS.md). Exact
@@ -213,6 +213,38 @@ def validate_feishu_runtime_config(settings: Settings) -> str:
     return "ready"
 
 
+class PendingProxyConfig(StrictModel):
+    _local_key: SecretStr | None = PrivateAttr(default=None)
+    enabled: bool = False
+    base_url: str = "http://127.0.0.1:3001/v1"
+    api_key_env: str = "PENDING_PROXY_API_KEY"
+    model: str = "auto"
+    timeout_seconds: int = Field(default=180, ge=5, le=600)
+    max_tokens: int = Field(default=2048, ge=256, le=8192)
+    context_window: int = Field(default=16384, ge=4096, le=131072)
+
+    def resolved_key(self) -> str:
+        return self._local_key.get_secret_value() if self._local_key is not None else os.environ.get(self.api_key_env, '')
+
+    @field_validator("base_url")
+    @classmethod
+    def valid_endpoint(cls, value: str) -> str:
+        parsed = urlparse(value)
+        if (parsed.scheme not in {"http", "https"} or not parsed.hostname
+                or parsed.username or parsed.password or parsed.query or parsed.fragment
+                or parsed.path.rstrip("/") != "/v1"):
+            raise ValueError("pending_proxy.base_url must be an HTTP(S) /v1 endpoint without credentials")
+        return value.rstrip("/")
+
+    @field_validator("api_key_env")
+    @classmethod
+    def valid_key_name(cls, value: str) -> str:
+        import re
+        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", value):
+            raise ValueError("api_key_env must name an environment variable")
+        return value
+
+
 class LlmConfig(StrictModel):
     enabled: bool = False
     active_provider: str = "ollama"
@@ -402,6 +434,7 @@ class Settings(StrictModel):
     mineru: MineruConfig = MineruConfig()
     feishu: FeishuConfig = FeishuConfig()
     llm: LlmConfig = LlmConfig()
+    pending_proxy: PendingProxyConfig = PendingProxyConfig()
     agnes: AgnesConfig = AgnesConfig()
     processing: ProcessingConfig = ProcessingConfig()
     curation: CurationConfig = CurationConfig()
@@ -557,6 +590,9 @@ def load_settings(path: Path | None = None) -> Settings:
     if env_classification_private_dir:
         raw["classification_private_dir"] = env_classification_private_dir
     settings = Settings.model_validate(raw)
+    key_name = settings.pending_proxy.api_key_env
+    if key_name in local_env:
+        settings.pending_proxy._local_key = SecretStr(local_env[key_name] or '')
     # A machine-local enable switch lets an existing long-running worker keep
     # reading its older strict YAML schema until a normal restart. The daily
     # coordinator is independent and uses the latest settings loader.

@@ -102,14 +102,21 @@ def classify_by_content(
 
 
 def _subject_match(
-    text: str, *, exclude: set[BusinessCategory] | None = None
+    text: str, *, exclude: set[BusinessCategory] | None = None, _ocr_normalized: bool = False
 ) -> tuple[BusinessCategory, str] | None:
+    original_text = text
     # Procedure references are not the subject of an otherwise ordinary document.
     text = re.sub(r"经(?:公司)?董事会(?:审议|审批|批准)(?:通过)?", "", text)
     # Remove only the generic form name, not the parenthesized business topic.
     text = re.sub(r"(?:业务|采购)?合同审批表", "", text)
     # Specific business subjects precede generic audit/procedure vocabulary.
     for category, pattern in (
+        ("06_人力资源", r"借调\s*[一二三四五六七八九十\d]*\s*名?\s*(?:工作人员|人员|员工)|营销(?:奖励|评奖)(?:方案|结果)"),
+        ("02_业务项目与投放租后", r"项目[^。\n]{0,20}提前(?:还款|结清)"),
+        ("08_行政采购与信息化", r"(?:对外|公益|慈善)捐赠|(?:关于|申请|请示)[^。\n]{0,20}捐赠"),
+        ("08_行政采购与信息化", r"(?:办公楼|办公场所|办公室|办公用房)[^。\n]{0,20}(?:租金|房租)|(?:租金|房租)[^。\n]{0,20}(?:办公楼|办公场所|办公室|办公用房)"),
+        ("02_业务项目与投放租后", r"租前息|(?:支付|收取|减免|退还|调整|催收|逾期)[^。\n]{0,12}租金|租金[^。\n]{0,12}(?:支付|收取|减免|退还|调整|催收|逾期)"),
+        ("08_行政采购与信息化", r"(?:缴纳|缴交|支付)[^。\n]{0,30}(?:协会|商会)[^。\n]{0,8}会费"),
         ("04_财务资金与融资", r"财务审计|财务报表审计|税务|会计核算"),
         ("02_业务项目与投放租后", r"项目.{0,20}(?:专项审查|设备采购|诉讼|清收)"),
         ("05_经营计划与绩效考核", r"年度投资计划|经营业绩考核|年度总结|经营例会"),
@@ -125,6 +132,19 @@ def _subject_match(
             match = re.search(pattern, text)
             if match:
                 return category, match.group(0)
+    if not _ocr_normalized:
+        removed = set()
+        for match in re.finditer(r'(?<=[\u4e00-\u9fff])[^\S\r\n]+(?=[\u4e00-\u9fff])', original_text):
+            removed.update(range(match.start(), match.end()))
+        if removed:
+            positions = [i for i in range(len(original_text)) if i not in removed]
+            normalized = ''.join(original_text[i] for i in positions)
+            result = _subject_match(normalized, exclude=exclude, _ocr_normalized=True)
+            if result:
+                category, quote = result
+                start = normalized.find(quote)
+                if start >= 0:
+                    return category, original_text[positions[start]:positions[start + len(quote) - 1] + 1]
     return None
 
 

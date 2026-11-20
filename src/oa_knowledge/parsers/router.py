@@ -64,7 +64,10 @@ def resolve_parser_version(engine: str, settings) -> str:
         from oa_knowledge.parsers.libreoffice_parser import libreoffice_engine_version
 
         return libreoffice_engine_version()
-    if engine=='archive':return 'archive-v1'
+    if engine=='archive':return 'archive-v3'
+    if engine == 'ofd':
+        from oa_knowledge.parsers.ofd_parser import VERSION
+        return VERSION
     raise ValueError(f"Unknown engine: {engine}")
 
 
@@ -244,11 +247,19 @@ def parse_file(
             return parse_with_libreoffice(
                 file_path, output_dir, profile_version=profile_version, settings=settings
             )
+        if engine == 'ofd':
+            from oa_knowledge.parsers.ofd_parser import parse_with_ofd
+            from oa_knowledge.parsers.windows_ocr import image_text
+            return parse_with_ofd(file_path, output_dir, profile_version=profile_version, ocr_image=image_text)
         if engine=='archive':
             from oa_knowledge.parsers.archive_parser import parse_with_archive
             return parse_with_archive(file_path,output_dir,settings=settings,profile_version=profile_version)
         raise ValueError(f"Unknown engine: {engine}")
 
+    if decision.actual_file_type == 'ofd':
+        from oa_knowledge.parsers.ofd_parser import parse_with_ofd
+        from oa_knowledge.parsers.windows_ocr import image_text
+        return parse_with_ofd(file_path, output_dir, profile_version=profile_version, ocr_image=image_text)
     if decision.actual_file_type in {'zip','rar','7z'}:
         from oa_knowledge.parsers.archive_parser import parse_with_archive
         return parse_with_archive(file_path,output_dir,settings=settings,profile_version=profile_version)

@@ -17,5 +17,16 @@ $kit = Join-Path $projectRoot '.mineru\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $kit)) { throw 'Install MinerU 4.0.11 in .mineru first.' }
 $env:MINERU_HOME = Join-Path $projectRoot 'data\mineru'
 $env:MINERU_MODEL_SOURCE = 'local'
-& $kit (Join-Path $PSScriptRoot 'mineru-local.py') api-server --host 127.0.0.1 --port $Port --tier $Tier --concurrency 1 --disable-image-analysis --upload-dir (Join-Path $env:MINERU_HOME 'uploads')
-exit $LASTEXITCODE
+$parent = [IO.Path]::GetFullPath($env:MINERU_HOME)
+$uploads = Join-Path $parent ('session-uploads-' + [guid]::NewGuid().ToString('N'))
+$null = New-Item -ItemType Directory -Path $uploads -ErrorAction Stop
+try {
+    & $kit (Join-Path $PSScriptRoot 'mineru-local.py') api-server --host 127.0.0.1 --port $Port --tier $Tier --concurrency 1 --disable-image-analysis --upload-dir $uploads
+    $serviceExit = $LASTEXITCODE
+} finally {
+    $dir = Get-Item -LiteralPath $uploads -ErrorAction Stop
+    if ($dir.FullName -ne $uploads -or $dir.Parent.FullName -ne $parent -or
+        ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected MinerU upload directory.' }
+    Remove-Item -LiteralPath $dir.FullName -Recurse -Force -ErrorAction Stop
+}
+exit $serviceExit

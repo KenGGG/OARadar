@@ -37,6 +37,13 @@ from oa_knowledge.web.status import (
 )
 
 
+class KnowledgeSearchRequest(BaseModel):
+    query: str = Field(default="", max_length=200)
+    tag: str = Field(default="", max_length=80)
+    category: str = Field(default="", pattern=r"^(SELF|GROUP|EXTERNAL|PUBLICATION|UNKNOWN)?$")
+    before: int | None = Field(default=None, ge=1)
+
+
 class AuthLoginRequest(BaseModel):
     token: str = Field(min_length=1, max_length=200)
 
@@ -142,6 +149,12 @@ def create_web_app(settings: Settings, config_path: Path | None = None) -> FastA
     app = FastAPI(title="OA Knowledge Hub", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.settings = settings
     app.state.bootstrap_token = bootstrap_token
+    from oa_knowledge.archive_classification import CLASSIFIER_REVISION
+    from oa_knowledge.source_library import CLASSIFIER_IMPLEMENTATION_SHA256
+    from oa_knowledge.code_revision import package_fingerprint
+    runtime_code = {'classifier_revision': CLASSIFIER_REVISION,
+                    'classifier_implementation_sha256': CLASSIFIER_IMPLEMENTATION_SHA256,
+                    'loaded_code_sha256': package_fingerprint()}
 
     # Validation errors must not echo submitted OA credentials back to the client.
     from fastapi.exceptions import RequestValidationError
@@ -421,6 +434,11 @@ def create_web_app(settings: Settings, config_path: Path | None = None) -> FastA
         except (OSError, RuntimeError) as exc:
             raise HTTPException(status_code=503, detail=f"dashboard unavailable: {exc}") from exc
 
+    @app.get("/api/service-health")
+    def get_service_health() -> dict:
+        from oa_knowledge.web.service_health import service_health
+        return {**service_health(current_collection_settings()), 'server_code': dict(runtime_code)}
+
     @app.get("/api/simple-status")
     def get_simple_status() -> dict:
         try:
@@ -535,6 +553,14 @@ def create_web_app(settings: Settings, config_path: Path | None = None) -> FastA
             media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": 'attachment; filename="oaradar-done-archives.csv"'},
         )
+
+    @app.post("/api/markdown-search")
+    def post_knowledge_search(body: KnowledgeSearchRequest) -> dict:
+        from oa_knowledge.web.knowledge_search import search_knowledge
+        if not any((body.query.strip(), body.tag.strip(), body.category)):
+            raise HTTPException(422, "请输入正文关键词、来源或标签")
+        return search_knowledge(settings, query=body.query.strip(), tag=body.tag.strip(),
+                                category=body.category, before=body.before)
 
     @app.get("/api/markdown-outputs")
     def get_markdown_outputs(

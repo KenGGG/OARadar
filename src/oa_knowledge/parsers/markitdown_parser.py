@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from markitdown import MarkItDown
+from markitdown import MarkItDown, StreamInfo
 
 from oa_knowledge.parsers.quality import assess_quality
 from oa_knowledge.parsers.router import ParseResult
@@ -41,8 +41,21 @@ def parse_with_markitdown(
     import tempfile
     import shutil
     decision = detect_format(file_path)
+    if decision.actual_file_type in {'html', 'htm'}:
+        charset = None
+        try:
+            with file_path.open(encoding='utf-8-sig') as source:
+                while source.read(65536):
+                    pass
+        except UnicodeDecodeError:
+            pass
+        else:
+            # MarkItDown guesses from its opening sample, which may contain
+            # only styles and scripts before the first UTF-8 body text.
+            charset = 'utf-8'
+        result = md.convert_local(file_path, stream_info=StreamInfo(extension='.html', mimetype='text/html', charset=charset))
     # Route disguised HTML/Office documents by bytes without renaming originals.
-    if decision.status_code == 'parseable' and file_path.suffix.lower() != '.' + decision.actual_file_type:
+    elif decision.status_code == 'parseable' and file_path.suffix.lower() != '.' + decision.actual_file_type:
         with tempfile.TemporaryDirectory(prefix='oaradar-format-') as temporary:
             normalized = Path(temporary) / ('source.' + decision.actual_file_type)
             shutil.copyfile(file_path, normalized)

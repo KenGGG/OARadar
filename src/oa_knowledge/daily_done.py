@@ -90,6 +90,13 @@ class DailyDoneRunner:
         self.state.update(heartbeat_at=now.isoformat(),pid=os.getpid(),
             next_run_at=next_daily_run(now,self.settings.daily_done.at_local_time,self.settings.app.timezone).isoformat())
         atomic_write_bytes(json.dumps(self.state,ensure_ascii=False,indent=2).encode('utf8'),self.settings.runtime_root,self.path.name)
+        from oa_knowledge.daily_done_report import poll_daily_reports
+        try:
+            poll_daily_reports(self.settings, self.engine, self.state, now)
+        except Exception as exc:
+            # Notification failure must never stop collection or conversion.
+            atomic_write_bytes(json.dumps({'error_type':type(exc).__name__,'at':now.isoformat()}).encode(),
+                               self.settings.runtime_root,'daily-done-report-error.json')
         return dict(self.state)
 
     def _job(self,identity):
@@ -132,17 +139,45 @@ class DailyDoneRunner:
                 queued+=1
         return queued
 
+    def _retry_inventory(self, now):
+        retries = self.state.get('inventory_retry_count', 0)
+        if retries < 3:
+            retry_at = self.state.get('inventory_retry_at')
+            if not retry_at:
+                self.state['inventory_retry_at'] = (now + timedelta(minutes=5 * 2**retries)).isoformat()
+                return self._save(now)
+            if now >= datetime.fromisoformat(retry_at):
+                job = self._job(self.state.get('inventory_job_id'))
+                if job and job['status'] == 'failed':
+                    try:
+                        control_collection(self.settings, job['id'], 'resume')
+                    except ValueError:
+                        return self._save(now)
+                    self.state.update(phase='inventory', status='syncing', last_error=None,
+                        inventory_retry_count=retries+1)
+                    self.state.pop('inventory_retry_at', None)
+        return self._save(now)
+
     def tick(self,*,now=None,force=False):
         now=now or datetime.now(timezone.utc)
         if not self.settings.daily_done.enabled:
             self.state['status']='disabled';return self._save(now)
         local=now.astimezone(ZoneInfo(self.settings.app.timezone));date=local.date().isoformat()
         phase=self.state.get('phase')
+        # Bounded recovery retains the original baseline and uses the normal
+        # OA lease/resume path. Manual pauses are never resumed here.
+        if phase == 'finished' and self.state.get('status') == 'failed':
+            job = self._job(self.state.get('inventory_job_id'))
+            if job and job['status'] in {'queued', 'running', 'completed', 'auth_required', 'paused'}:
+                # Reattach when an operator resumed the failed checkpoint.
+                self.state['phase'] = phase = 'inventory'
+            elif self.state.get('run_date') == date:
+                return self._retry_inventory(now)
         if phase in {'inventory','download'}:
             field='inventory_job_id'if phase=='inventory'else'download_job_id'
             job=self._job(self.state.get(field))
             if not job:
-                self.state.update(status='failed',last_error='后台任务记录缺失');return self._save(now)
+                self.state.update(phase='finished',status='failed',last_error='后台任务记录缺失');return self._save(now)
             if job['status']=='auth_required':
                 # A successful interactive login may resume the same checkpoint.
                 with Session(self.engine)as db:
@@ -176,7 +211,6 @@ class DailyDoneRunner:
                     self.state.update(phase='finished',status='failed',last_error='已办清单未完整同步，未开始自动下载')
                     return self._save(now)
                 self.state['inventory_completed_at']=now.isoformat()
-                self.state['run_date']=date
                 download=start_collection(self.settings,'done_download')
                 self.state.update(phase='download',download_job_id=download['id'],status='downloading',last_error=None)
             else:

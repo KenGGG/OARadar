@@ -6,7 +6,79 @@ import os
 from datetime import datetime, timezone
 
 from sqlalchemy import select
-from oa_knowledge.db.models import ArchivedFile, OAManifestItem
+from oa_knowledge.db.models import ArchivedFile, OAManifestItem, OAItem, PipelineTask, ParseJob
+
+
+def read_pipeline_conversion(settings, session=None):
+    """Current delivery queue, never an old traversal's completion flag."""
+    if session is None:
+        if not settings.database_path.is_file():
+            return None
+        from sqlalchemy.orm import Session
+        from oa_knowledge.db.engine import create_db_engine
+        engine = create_db_engine(settings.database_path)
+        try:
+            with Session(engine) as db:
+                return read_pipeline_conversion(settings, db)
+        finally:
+            engine.dispose()
+    tasks = list(session.scalars(select(PipelineTask).where(PipelineTask.queue_name == 'markdown_delivery').order_by(PipelineTask.id)))
+    if not tasks:
+        return None
+    now = datetime.now(timezone.utc)
+    latest = {task.logical_item_key: task for task in tasks}
+    waiting = [t for t in tasks if t.status in {'queued', 'local_queued'}]
+    running = [t for t in tasks if t.status == 'running']
+    failed = sum(t.status == 'failed' for t in latest.values())
+    heartbeat = None
+    pid = None
+    fresh = False
+    alive = None
+    try:
+        raw = json.loads((settings.runtime_root / 'local-delivery-worker.json').read_text(encoding='utf8'))
+        pid = int(raw['pid'])
+        heartbeat = datetime.fromisoformat(raw['heartbeat_at'])
+        age = (now - heartbeat).total_seconds()
+        fresh = 0 <= age <= 120
+        alive = process_running(pid)
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    checkpoints = 0
+    checkpoint_at = None
+    for task in running:
+        file_ids = json.loads(task.payload_json or '{}').get('repair_file_ids')
+        if file_ids is None:
+            file_ids = list(session.scalars(select(ArchivedFile.id).join(OAItem).where(
+                OAItem.oa_item_key == task.logical_item_key).limit(32)))
+        for file_id in file_ids[:32]:
+            source = session.get(ArchivedFile, file_id)
+            job = session.scalar(select(ParseJob).where(ParseJob.file_id == file_id).order_by(ParseJob.id.desc()))
+            if source is None or job is None:
+                continue
+            work = settings.parse_work_root / 'parse' / str(source.content_object_id) / f'artifact-{job.id}'
+            for path in work.rglob('member-result.json'):
+                try:
+                    stamp = path.stat().st_mtime
+                except OSError:
+                    continue
+                checkpoints += 1
+                checkpoint_at = max(checkpoint_at or stamp, stamp)
+    progress_age = now.timestamp() - checkpoint_at if checkpoint_at else None
+    suspected = bool(running and progress_age is not None and progress_age > max(1800, settings.mineru.read_timeout_seconds * 2))
+    pending = len(waiting)
+    status = ('stopped' if alive is False else 'unknown' if not fresh else
+              'blocked' if suspected else 'running' if running else 'waiting') if (running or pending) else ('blocked' if failed else 'finished')
+    return dict(available=True, live=True, source='pipeline', status=status,
+                stage=running[0].stage if running else 'waiting' if pending else 'finished',
+                scope_done_items=len(latest), processed=sum(t.status in {'completed', 'failed'} for t in latest.values()),
+                queued=pending, running=len(running), failed=failed,
+                historical_failed=sum(t.status == 'failed' for t in tasks),
+                waiting_items=len({t.logical_item_key for t in waiting}),
+                worker_pid=pid, heartbeat_at=heartbeat.isoformat() if heartbeat else None,
+                updated_at=heartbeat.isoformat() if heartbeat else None, stale=not fresh,
+                member_checkpoints=checkpoints,
+                last_progress_at=datetime.fromtimestamp(checkpoint_at, timezone.utc).isoformat() if checkpoint_at else None,
+                stall_suspected=suspected, current_title=None, current_attachment=None)
 
 
 def process_running(pid: int) -> bool | None:

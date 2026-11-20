@@ -32,14 +32,14 @@ class AuditObservation:
     inventory_only: bool = False
 
 
-def observe_inventory_capture(capture) -> AuditObservation:
+def observe_inventory_capture(capture, *, resolve_alias=None) -> AuditObservation:
     """Count actual UI entries without fetching file bodies or hashing local bytes."""
     from oa_knowledge.collector.detail import attachment_filename_identity, same_attachment_filename
     if any(issue.get('kind') not in {'depth_limit_reached'} for issue in capture.capture_issues):
         raise ValueError('Online attachment inventory is incomplete; item needs verification')
     evidence = {}
-    containers = [capture.attachments] + [c.attachments for c in capture.related_containers]
-    for attachments in containers:
+    containers = [(None, capture.attachments)] + [(c.container_key, c.attachments) for c in capture.related_containers]
+    for container_key, attachments in containers:
         real = [a for a in attachments if not a.attachment_key.startswith(('cap4-widget:', 'cap4:'))]
         for attachment in attachments:
             if attachment.file_role not in ATTACHMENT_ROLES:
@@ -50,7 +50,10 @@ def observe_inventory_capture(capture) -> AuditObservation:
                 exact = [a for a in matches if attachment_filename_identity(a.filename) == attachment_filename_identity(attachment.filename)]
                 matches = exact or matches
                 if len(matches) > 1:
-                    raise ValueError('Online attachment identity is ambiguous; manual verification required')
+                    resolved = resolve_alias(attachment, matches, container_key) if resolve_alias else None
+                    matches = [a for a in matches if a.attachment_key == resolved] if resolved else matches
+                    if len(matches) != 1:
+                        raise ValueError('Online attachment identity is ambiguous; manual verification required')
                 if len(matches) == 1:
                     key = matches[0].attachment_key
             evidence.setdefault(key, (attachment.file_role, key, None, None))
@@ -58,6 +61,45 @@ def observe_inventory_capture(capture) -> AuditObservation:
         issue.get('kind') == 'depth_limit_reached' for issue in capture.capture_issues)
     return AuditObservation(len(evidence), depth_limit_reached=depth,
                             attachment_evidence=tuple(evidence.values()), inventory_only=True)
+
+
+def resolve_inventory_alias(settings, engine, oa_item_key, alias, candidates, container_key=None):
+    """Use a verified prior full-name mapping only among currently visible IDs.
+
+    A shortened panel label is not a third file. A full widget name can be
+    matched to its already archived real ID when both the protected original's
+    size and SHA256 still agree. Ambiguous or missing evidence stays unresolved.
+    """
+    from oa_knowledge.collector.detail import attachment_filename_identity
+    from oa_knowledge.archive.integrity import sha256_file
+    from oa_knowledge.runtime_paths import resolve_original_path
+    name = attachment_filename_identity(alias.filename)
+    if '...' in name:
+        return None
+    with Session(engine) as db:
+        item = db.scalar(select(OAItem).where(OAItem.oa_item_key == oa_item_key))
+        if not item:
+            return None
+        rows = db.scalars(select(ArchivedFile).where(
+            ArchivedFile.oa_item_id == item.id,
+            ArchivedFile.attachment_key.in_([a.attachment_key for a in candidates]),
+            ArchivedFile.download_status == 'verified',
+        )).all()
+        matches = set()
+        for row in rows:
+            if container_key and row.source_container_key != container_key:
+                continue
+            if not container_key and row.depth != 1:
+                continue
+            if attachment_filename_identity(row.original_name or '') != name or not row.sha256 or not row.local_relpath:
+                continue
+            try:
+                path = resolve_original_path(settings, row.local_relpath)
+                if path.is_file() and row.size_bytes == path.stat().st_size and sha256_file(path) == row.sha256:
+                    matches.add(row.attachment_key)
+            except (OSError, ValueError):
+                continue
+        return next(iter(matches)) if len(matches) == 1 else None
 
 
 def _sorted_evidence(rows: list[AttachmentEvidence] | tuple[AttachmentEvidence, ...]) -> list[AttachmentEvidence]:
@@ -427,14 +469,17 @@ def enroll_new_manifest_items(session: Session, run: OnlineAuditRun) -> int:
     return len(manifests)
 
 
-def _enqueue_missing_download(session: Session, run: OnlineAuditRun, item: OnlineAuditItem) -> bool:
+def _enqueue_missing_download(session: Session, run: OnlineAuditRun, item: OnlineAuditItem, *, confirmed_keys=()) -> bool:
     """Queue a read-only recapture without overwriting mismatch evidence."""
     if not item.workitem_id_text:
         return False
     manifest = session.get(OAManifestItem, item.manifest_item_id) if item.manifest_item_id else None
     if manifest and (manifest.processing_status == 'skipped' or manifest.matched_exclusion_keyword):
         return False
-    digest = hashlib.sha256(f"{run.id}:{item.oa_item_key}".encode()).hexdigest()[:24]
+    identity = f"{run.id}:{item.oa_item_key}"
+    if confirmed_keys:
+        identity += ':' + ','.join(sorted(confirmed_keys))
+    digest = hashlib.sha256(identity.encode()).hexdigest()[:24]
     key = f"online-audit:{run.id}:{digest}:supplement-v1"
     if session.scalar(select(PipelineTask.id).where(PipelineTask.idempotency_key == key)):
         return False
@@ -450,6 +495,36 @@ def _enqueue_missing_download(session: Session, run: OnlineAuditRun, item: Onlin
         }, ensure_ascii=False),
     ))
     return True
+
+
+def confirmed_numeric_missing(settings, session, item, observation):
+    """A UI alias or unbound manual import can never authorize a download.
+
+    Only a complete fresh inventory of real OA file IDs can prove that the
+    protected archive lacks a currently visible file. The normal recapture
+    reuses existing verified bytes rather than downloading them again.
+    """
+    if not observation.inventory_only or observation.depth_limit_reached or not observation.attachment_evidence:
+        return set()
+    online_ids = {r[1] for r in observation.attachment_evidence}
+    if not all(re.fullmatch(r'-?\d{12,}', key) for key in online_ids):
+        return set()
+    item_row = session.scalar(select(OAItem).where(OAItem.oa_item_key == item.oa_item_key))
+    files = list(session.scalars(select(ArchivedFile).where(ArchivedFile.oa_item_id == item_row.id))) if item_row else []
+    if any(f.attachment_key.startswith('manual-import:') for f in files):
+        return set()
+    from oa_knowledge.runtime_paths import resolve_original_path
+    present = set()
+    for file in files:
+        if file.download_status != 'verified' or not file.local_relpath:
+            continue
+        try:
+            path = resolve_original_path(settings, file.local_relpath)
+            if path.is_file() and path.stat().st_size == file.size_bytes:
+                present.add(file.attachment_key)
+        except (OSError, ValueError):
+            pass
+    return online_ids - present
 
 
 def requeue_supplemented_item(
@@ -620,6 +695,8 @@ def execute_audit(
             now = datetime.now(timezone.utc)
             run.status = "running"; run.started_at = run.started_at or now
             job = session.get(OperationJob, run.job_id) if run.job_id else None
+            verification_only = bool(job and json.loads(job.parameters_json or '{}').get('verification_only'))
+            confirmed_only = bool(job and json.loads(job.parameters_json or '{}').get('confirmed_missing_downloads'))
             if job:
                 job.status = "running"
                 job.started_at = job.started_at or now
@@ -643,6 +720,15 @@ def execute_audit(
                 item.error_code = None; item.error_detail = None
                 _event(session, run.id, "item_started", f"正在复查：{item.title}", item_id=item.id); session.commit()
                 started = monotonic()
+                item_id = item.id
+                # Download facts are independent of whether OA's UI aliases
+                # can be resolved. Persist them before the online operation so
+                # a view-reading error never reports existing originals as 0.
+                (item.database_attachments, item.downloaded_attachments,
+                 item.markdown_attachments, item.local_inventory_sha256,
+                 item.local_content_sha256, local_evidence) = _local_counts(session, item)
+                item.local_evidence_json = serialize_attachment_evidence(local_evidence)
+                session.commit()
                 try:
                     observation = inspect_item(item)
                     item = session.get(OnlineAuditItem, item.id); assert item
@@ -710,17 +796,28 @@ def execute_audit(
                             and evidence_is_historical_subset(online_evidence, local_evidence)
                         ):
                             item.status = "historical_retained"
-                    if item.status == "missing_download" and _enqueue_missing_download(session, run, item):
+                    confirmed_missing = (confirmed_numeric_missing(settings, session, item, observation)
+                                         if confirmed_only and item.status in {'missing_download', 'inventory_mismatch'} else set())
+                    supplement_allowed = item.status == 'missing_download' and not verification_only or bool(confirmed_missing)
+                    supplement_queued = False
+                    if supplement_allowed:
+                        supplement_queued = (_enqueue_missing_download(session, run, item, confirmed_keys=confirmed_missing)
+                                             if confirmed_missing else _enqueue_missing_download(session, run, item))
+                    if supplement_queued:
                         _event(
                             session, run.id, "supplement_enqueued",
                             "已将缺失附件事项加入安全补下载队列",
-                            item_id=item.id, details={"status": item.status},
+                            item_id=item.id, details={"status": item.status, "confirmed_missing_count": len(confirmed_missing)},
                         )
                     event_type, level = "item_completed", "info" if item.status == "matched" else "warning"
                     _event(session, run.id, event_type, f"复查完成：{item.title}", item_id=item.id,
                            level=level, details={"recognized": item.recognized_attachments, "downloaded": item.downloaded_attachments, "status": item.status})
                 except Exception as exc:
-                    item = session.get(OnlineAuditItem, item.id); assert item
+                    # A failed flush invalidates the transaction. Roll back
+                    # before loading the item, otherwise PendingRollbackError
+                    # stops the entire multi-day audit and hides the cause.
+                    session.rollback()
+                    item = session.get(OnlineAuditItem, item_id); assert item
                     item.status = "access_failed"; item.error_code = "OA_ACCESS_ERROR"; item.error_detail = _sanitize_error(exc)
                     _event(session, run.id, "item_failed", f"OA访问失败：{item.title}", item_id=item.id, level="error", details={"error_code": item.error_code})
                 item.finished_at = datetime.now(timezone.utc); item.elapsed_seconds = round(monotonic() - started, 3)

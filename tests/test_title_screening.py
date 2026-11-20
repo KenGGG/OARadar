@@ -331,3 +331,20 @@ def test_preview_detail_reads_dom_without_clicking_or_downloading(monkeypatch):
     assert evidence["attachment_count"] is None
     assert evidence["review_complete"] is False
     assert page.closed
+
+
+def test_preview_prefers_readable_frame_over_empty_content_iframe(monkeypatch):
+    from oa_knowledge.collector.detail import CollaborationDetailAdapter
+    from oa_knowledge.collector.review import preview_detail
+
+    url = "https://synthetic-oa.test/detail"
+    frames = [
+        SimpleNamespace(name="zwIframe", url="https://synthetic-oa.test/content/content.do",
+                        content=lambda: "<script>const placeholder = 'metadata';</script><style>p {color:red}</style>"),
+        SimpleNamespace(name="main", url=url, content=lambda: "<p>synthetic body</p>"),
+    ]
+    page = SimpleNamespace(url=url, frames=frames, goto=lambda *args, **kwargs: None,
+                           locator=lambda _: SimpleNamespace(count=lambda: 0), close=lambda: None)
+    monkeypatch.setattr(CollaborationDetailAdapter, "_wait_dynamic_content", lambda *args, **kwargs: None)
+    evidence = preview_detail(SimpleNamespace(new_page=lambda: page), url, "https://synthetic-oa.test")
+    assert evidence["body"].strip() == "synthetic body"

@@ -1,5 +1,6 @@
 """Synthetic-only checks for the read-only review exporter."""
 import csv
+import hashlib
 import importlib.util
 from pathlib import Path
 
@@ -8,6 +9,90 @@ import pytest
 spec = importlib.util.spec_from_file_location('local_audit', Path(__file__).parents[1] / 'tools/local_classification_audit.py')
 audit = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(audit)
+
+
+def test_own_form_selection_does_not_require_company_identity(monkeypatch):
+    monkeypatch.setattr(audit, 'IDENTITY', {})
+    item = {'title': '内部事项呈批表（合成事项）', 'exports': [
+        {'id': 1, 'status': 'success', 'source_role': 'official_body',
+         'source_name': '外部参考通知.pdf', 'markdown_relpath': 'external.md'},
+        {'id': 2, 'status': 'success', 'source_role': 'direct_attachment',
+         'source_name': '内部事项呈批表.pdf', 'markdown_relpath': 'form.md'}]}
+    ranked, _, uncertain = audit.primary_candidates(item, allow_model=False)
+    assert ranked[0]['id'] == 2
+    assert not uncertain
+    assert audit.source_constraint(item) is None
+
+
+@pytest.mark.parametrize('same_hash,same_role,expected_uncertain', [
+    (True, True, False), (False, True, True), (True, False, True),
+])
+def test_identical_exports_do_not_create_false_primary_conflict(same_hash, same_role, expected_uncertain):
+    item = {'title': '合成审批事项', 'exports': [
+        {'id': 1, 'status': 'success', 'source_name': '合成申请.pdf',
+         'markdown_relpath': 'a.md', 'markdown_sha256': 'synthetic-a', 'source_role': 'direct_attachment'},
+        {'id': 2, 'status': 'success', 'source_name': '合成申请.pdf',
+         'markdown_relpath': 'b.md', 'markdown_sha256': 'synthetic-a' if same_hash else None,
+         'source_role': 'direct_attachment' if same_role else 'official_attachment'}]}
+    ranked, _, uncertain = audit.primary_candidates(item, allow_model=False)
+    assert uncertain is expected_uncertain
+    assert len(ranked) == (2 if expected_uncertain else 1)
+
+
+def test_offline_primary_selection_never_calls_model(monkeypatch):
+    monkeypatch.setattr(audit, 'chat', lambda *a, **kw: pytest.fail('offline audit called model'))
+    item = {'title': '合成事项', 'exports': [
+        {'id': 1, 'status': 'success', 'source_name': '合成甲.pdf', 'markdown_relpath': 'a.md'},
+        {'id': 2, 'status': 'success', 'source_name': '合成乙.pdf', 'markdown_relpath': 'b.md'}]}
+    ranked, reason, uncertain = audit.primary_candidates(item, allow_model=False)
+    assert len(ranked) == 2
+    assert uncertain is True
+
+
+def test_topic_audit_does_not_resolve_uncertain_primary_from_supporting_body(monkeypatch):
+    import sys
+    monkeypatch.setitem(sys.modules, 'local_classification_audit', audit)
+    spec = importlib.util.spec_from_file_location('topic_audit', Path(__file__).parents[1] / 'tools/audit_internal_topics.py')
+    topics = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(topics)
+    monkeypatch.setattr(topics, 'primary_candidates', lambda *a, **kw: ([{}], '并列', True))
+    monkeypatch.setattr(topics, 'load_documents', lambda *a: ([{
+        'text': '财务审计', 'path': 'markdown/synthetic.md', 'sha256': 'synthetic', 'scope': '全文'}], []))
+    result = topics.audit_items([{'key': '001', 'title': '内部事项呈批表'}])[0]
+    assert result['status'] == 'primary_uncertain'
+    assert result['category'] is None
+    assert result['key'] == '001'
+
+
+def test_legacy_export_paths_are_not_document_evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit, 'ROOT', tmp_path)
+    directory = tmp_path / 'data' / 'markdown'
+    directory.mkdir(parents=True)
+    raw = ('# 财务审计.pdf\n\n> [!info] 来源信息\n'
+           '> - 原始路径：治理制度/财务审计.pdf\n\n'
+           '## 文档内容\n\n合成租后检查正文\n\n'
+           '## 转换说明\n\n转换成功').encode('utf8')
+    (directory / 'synthetic.md').write_bytes(raw)
+    docs, issues = audit.load_documents({'exports': [{
+        'status': 'success', 'markdown_relpath': 'synthetic.md',
+        'markdown_sha256': hashlib.sha256(raw).hexdigest()}]})
+    assert not issues
+    assert docs[0]['text'] == '合成租后检查正文'
+    assert docs[0]['sha256'] == hashlib.sha256(raw).hexdigest()
+
+
+@pytest.mark.parametrize('valid_hash', [True, False])
+def test_changed_markdown_is_not_classification_evidence(tmp_path, monkeypatch, valid_hash):
+    monkeypatch.setattr(audit, 'ROOT', tmp_path)
+    directory = tmp_path / 'data' / 'markdown'
+    directory.mkdir(parents=True)
+    raw = '合成公司年度财务报告'.encode('utf8')
+    (directory / 'synthetic.md').write_bytes(raw)
+    export = {'status': 'success', 'markdown_relpath': 'synthetic.md',
+              'markdown_sha256': hashlib.sha256(raw if valid_hash else b'old').hexdigest()}
+    docs, issues = audit.load_documents({'exports': [export]})
+    assert bool(docs) is valid_hash
+    assert ('markdown_hash_changed' in issues) is (not valid_hash)
 
 
 def test_path_cannot_escape(tmp_path):

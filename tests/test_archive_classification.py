@@ -11,6 +11,7 @@ from oa_knowledge.db.models import OAManifestItem
 from sqlalchemy.orm import Session
 from test_title_screening import specification as screening_spec, import_spec, view
 import json
+import hashlib
 
 
 def specification():
@@ -24,6 +25,64 @@ def specification():
 
 def row(title):
     return SimpleNamespace(title=title, workitem_id_text="-9000000000000000001", oa_item_key="done:-9000000000000000001", initiated_at=datetime(2026,10,10), completed_at=None, sender="合成监管局")
+
+
+def test_group_assignment_requires_exact_people_and_scoped_title():
+    spec = specification()
+    spec['group_assignment_rules'] = [
+        {'mapping_id': 'G', 'original_sender': '合成甲', 'relay_sender': '合成乙(合成租赁)',
+         'title_pattern': r'请各单位提供20\d{2}年季度工作报告'},
+    ]
+    rules = ArchiveRules(spec)
+    title = '请各单位提供2025年季度工作报告（由合成甲原发）'
+    assert rules.group_assignment(title, '合成乙（合成租赁）')['id'] == 'G'
+    assert rules.group_assignment(title, '其他人员（合成租赁）') is None
+    assert rules.group_assignment(title.replace('合成甲', '其他人员'), '合成乙(合成租赁)') is None
+    assert rules.group_assignment(title.replace('工作报告', '任免通知'), '合成乙(合成租赁)') is None
+    spec['group_assignment_rules'][0]['mapping_id'] = 'E'
+    with pytest.raises(ValueError, match='group_assignment_rules'):
+        ArchiveRules(spec)
+
+
+def test_local_group_assignment_validates_file_and_fingerprints_exact_bytes(tmp_path):
+    from oa_knowledge.source_library import _local_group_assignments
+
+    root = tmp_path / 'source-policy'
+    root.mkdir()
+    path = root / 'group-assignment-rules.json'
+    row_title = '请提交季度报告(由合成甲原发)'
+    rules = ArchiveRules(specification())
+    settings = SimpleNamespace(data_root=tmp_path)
+    assert _local_group_assignments(settings, rules, row_title) == ((), None)
+    entries = [{'mapping_id': None, 'original_sender': '合成甲', 'relay_sender': '合成乙',
+                'title_pattern': '请提交季度报告'}]
+    raw = json.dumps(entries, ensure_ascii=False).encode()
+    path.write_bytes(raw)
+    loaded, digest = _local_group_assignments(settings, rules, row_title)
+    assert digest == hashlib.sha256(raw).hexdigest()
+    assert rules.group_assignment(row_title, '合成乙', loaded) == {'id': None, 'name': None}
+    path.write_bytes(raw + b'\n')
+    assert _local_group_assignments(settings, rules, row_title)[1] != digest
+    entries[0]['title_pattern'] = '['
+    path.write_text(json.dumps(entries), encoding='utf8')
+    assert _local_group_assignments(settings, rules, row_title) == ((), None)
+
+
+def test_group_assignment_without_original_sender_requires_verified_body():
+    spec = specification()
+    entry = {'mapping_id': 'G', 'original_sender': None, 'relay_sender': '合成乙',
+             'title_pattern': '关于联合检查的汇报', 'body_pattern': '合成集团审批检查结果'}
+    spec['group_assignment_rules'] = [entry]
+    rules = ArchiveRules(spec)
+    title = '关于联合检查的汇报'
+    body = '合成集团审批检查结果，现发送检查报告。'
+    assert rules.group_assignment(title, '合成乙', verified_body=body)['id'] == 'G'
+    assert rules.group_assignment(title, '合成乙') is None
+    assert rules.group_assignment(title, '合成乙', verified_body='合成集团参与现场检查') is None
+    assert rules.group_assignment(title + '(由合成甲原发)', '合成乙', verified_body=body) is None
+    del entry['body_pattern']
+    with pytest.raises(ValueError, match='group_assignment_rules'):
+        ArchiveRules(spec)
 
 
 @pytest.mark.parametrize("title,category", [
