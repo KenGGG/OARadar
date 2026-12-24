@@ -14,6 +14,9 @@ def test_group_finance_notice_accepts_dated_short_name_with_enterprise_audience(
     risk = '关于报送2025年财务风险预警指标的通知\n各部门、各企业：\n请按要求反馈。\n合成开发投资\n2025年7月\n合成开发投资集团有限公司'
     assert _corporate_evidence(rules, '', [risk])[0][0] == 'GROUP'
     assert not _corporate_evidence(rules, '', [risk.rsplit('\n', 1)[0]])
+    training = risk.replace('财务风险预警指标', '企业培训计划')
+    assert _corporate_evidence(rules, '', [training])[0][0] == 'GROUP'
+    assert not _corporate_evidence(rules, '', [training.replace('合成开发投资集团有限公司', '合成租赁')])
 
 
 def test_company_meeting_notice_requires_company_in_heading():
@@ -51,7 +54,7 @@ def test_group_policy_consultation_requires_draft_and_signed_request():
     policy = '澄川合成集团有限公司合成项目准入机制实施方案'
     title = '关于' + policy + '征求意见的协同'
     draft = '**澄川合成集团有限公司合成项目**\n**准入机制实施方案**'
-    request = '现向各企业征求意见。请通过OA提交反馈意见至合成乙部。\n合成集团张合成'
+    request = '现向各企业征求意见。请通过OA提交反馈意见至企划部。\n合成集团张合成'
     assert _corporate_evidence(rules, title, [request, draft])[0][0] == 'GROUP'
     assert not _corporate_evidence(rules, title, [draft])
     assert not _corporate_evidence(rules, title, [request, draft.replace('合成集团', '外部集团')])

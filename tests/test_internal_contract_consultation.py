@@ -8,8 +8,8 @@ from test_archive_classification import specification
 from test_source_library import setup_case
 from test_library_review_evidence import add_preview
 
-TITLE = '关于征求示例服务合同修订意见的通知'
-BODY = '各位领导：\n现就业务系统服务合同展开意见征集，请各位领导于本周内回复同意或提出修改意见。\n组织人事部\n2026年11月5日'
+TITLE = '合成培训合同意见征集'
+BODY = '各位领导：\n合成培训合同正在征求意见，请在练习平台反馈。\n组织人事部\n2097年6月5日'
 CONTRACT = '合成服务合同\n甲方：合成租赁\n乙方：合成供应商'
 
 

@@ -15,18 +15,19 @@ from datetime import datetime, timezone
 import json
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from oa_knowledge.config import Settings, validate_feishu_runtime_config
-from oa_knowledge.db.engine import create_db_engine
+from oa_knowledge.db.engine import managed_session
 from oa_knowledge.db.models import (
     ArchivedFile, ItemOccurrence, MarkdownExport, OAItem, OAManifestItem,
     PipelineTask, SummaryJob, SummaryVersion,
 )
 from oa_knowledge.web.schedule_views import schedule_status
-from oa_knowledge.web.status import dashboard_status
-from oa_knowledge.web.delivery_facts import delivery_facts_map
+from oa_knowledge.web.status import oa_activity_card, worker_activity
+from oa_knowledge.web.service_health import integrity_snapshot
+from oa_knowledge.delivery_facts import delivery_facts_map, done_overview_facts
 
 # 已办事项的简化状态及中文标签（spec §4.1 / §6.2）。
 _SIMPLE_DONE_LABELS: dict[str, str] = {
@@ -38,20 +39,6 @@ _SIMPLE_DONE_LABELS: dict[str, str] = {
 }
 
 _ALLOWED_SIMPLE_STATES = tuple(_SIMPLE_DONE_LABELS)
-
-# OA 后台活动文案（与 console_views._OA_JOB_ACTIVITY 保持一致口径，但此处独立避免循环导入）。
-_OA_JOB_ACTIVITY = {
-    "online_audit": "正在逐项核验已办",
-    "scheduled_bootstrap": "正在执行初始化扫描",
-    "scheduled_hourly": "正在扫描待办与新增已办",
-    "scheduled_nightly": "正在执行夜间归档检查",
-    "full_manifest": "正在同步 OA 已办清单",
-    "full_manifest_retry": "正在重试已办清单同步",
-    "done_incremental": "正在增量检查已办",
-    "archive_batch": "正在下载并归档已办",
-    "backfill_campaign": "正在补齐历史已办",
-    "verified_archive_migration": "正在迁移已核验历史原件",
-}
 
 # 已办扫描频率固定从已部署计划事实翻译（spec §4.3 / §5）。
 _DONE_SCAN_FREQUENCY_TEXT = "每小时 05 分检查"
@@ -93,106 +80,141 @@ def _classify_done_item(
         return "waiting_markdown", None
     if markdown_failed:
         return "attention", "Markdown 交付失败"
-    if task_phase == "markdown" and task_status == "failed":
+    if task_phase == "markdown" and task_status == "failed" and not has_success_item_index:
         return "attention", "Markdown 交付失败"
     if not has_success_item_index:
         return "attention", "缺少 Markdown 任务"
     return "completed", None
 
 
-def _latest_done_task_facts(session: Session, keys: list[str]) -> dict[str, dict[str, tuple[str, bool]]]:
-    """Load the newest download and Markdown task per item in one query."""
-    if not keys:
-        return {}
+def _chunks(values: list[str | int], size: int = 500):
+    for idx in range(0, len(values), size):
+        yield values[idx : idx + size]
+
+
+def _latest_done_task_facts(session: Session, keys: list[str] | None = None) -> dict[str, dict[str, tuple[str, bool]]]:
+    """Load the newest tasks for the full manifest or a caller-selected subset."""
     download_stages = ("done_capture_and_archive", "archive_verify")
     markdown_stages = ("attachment_inventory", "parse", "source_publish", "classify", "index_publish")
     result: dict[str, dict[str, tuple[str, bool]]] = {}
-    rows = session.execute(select(
-        PipelineTask.logical_item_key, PipelineTask.stage, PipelineTask.status, PipelineTask.recoverable,
-    ).where(
-        PipelineTask.logical_item_key.in_(keys),
-        PipelineTask.stage.in_((*download_stages, *markdown_stages)),
-    ).order_by(PipelineTask.logical_item_key, PipelineTask.created_at.desc(), PipelineTask.id.desc()))
-    for key, stage, status, recoverable in rows:
-        if status == 'local_queued':
-            status = 'queued'
-        phase = "download" if stage in download_stages else "markdown"
-        result.setdefault(key, {}).setdefault(phase, (status, recoverable))
+    phase = case((PipelineTask.stage.in_(download_stages), "download"), else_="markdown")
+    latest = func.row_number().over(
+        partition_by=(PipelineTask.logical_item_key, phase),
+        order_by=(PipelineTask.created_at.desc(), PipelineTask.id.desc()),
+    )
+    key_groups = (select(OAManifestItem.oa_item_key),) if keys is None else _chunks(keys)
+    for chunk in key_groups:
+        ranked = select(
+            PipelineTask.logical_item_key, phase.label("phase"), PipelineTask.status, PipelineTask.recoverable,
+            latest.label("position"),
+        ).where(
+            PipelineTask.logical_item_key.in_(chunk),
+            PipelineTask.stage.in_((*download_stages, *markdown_stages)),
+        ).subquery()
+        rows = select(ranked.c.logical_item_key, ranked.c.phase, ranked.c.status, ranked.c.recoverable).where(
+            ranked.c.position == 1)
+        for key, task_phase, status, recoverable in session.execute(rows):
+            result.setdefault(key, {})[task_phase] = ("queued" if status == "local_queued" else status, recoverable)
     return result
 
 
-def _done_simple_status_map(session: Session, *, items=None, facts=None) -> dict[int, tuple[str, str, str | None]]:
+def _done_state(processing_status: str, item_facts: dict, tasks: dict) -> tuple[str, str, str | None]:
+    """Single precedence rule for the list, filter, CSV export and overview."""
+    phase = "markdown" if processing_status in {"downloaded", "no_attachment"} else "download"
+    task = tasks.get(phase)
+    status = item_facts.get("status")
+    state, reason = _classify_done_item(
+        processing_status=processing_status, has_success_item_index=status == "complete",
+        markdown_failed=status == "failed" or bool(item_facts.get("unsupported")),
+        task_status=task[0] if task else None, task_phase=phase if task else None,
+    )
+    if processing_status not in {"depth_limit_reached", "skipped"}:
+        if status == "excluded":
+            state, reason = "excluded", None
+        elif status == "working" and phase == "markdown" and not task:
+            state, reason = "waiting_markdown", None
+        elif status == "needs_review" and state not in {"waiting_markdown", "waiting_download"}:
+            state, reason = "attention", item_facts["reason"]
+        elif status == "partial" and state == "attention" and phase == "markdown":
+            reason = item_facts.get("reason") or reason
+    return state, _SIMPLE_DONE_LABELS[state], reason
+
+
+def _done_simple_status_map(
+    session: Session, *, items=None, facts=None, manifests=None, task_facts=None,
+) -> dict[int, tuple[str, str, str | None]]:
     """为全部已办事项计算简化状态，返回 ``{manifest_id: (state, label, reason)}``。
 
     用于已办列表的服务端状态筛选，保证 total / 页数基于完整筛选结果（plan Task 2）。
     """
-    manifests = session.execute(
-        select(
-            OAManifestItem.id,
-            OAManifestItem.processing_status,
-            OAManifestItem.oa_item_key,
-        )
-    ).all()
+    if manifests is None:
+        manifests = session.execute(
+            select(
+                OAManifestItem.id,
+                OAManifestItem.processing_status,
+                OAManifestItem.oa_item_key,
+            )
+        ).all()
 
     if items is None:
         items = list(session.scalars(select(OAItem).where(OAItem.source_channel == "done")))
     if facts is None:
         facts = delivery_facts_map(session, items)
     facts_by_key = {item.oa_item_key: facts[item.id] for item in items}
-    task_facts = _latest_done_task_facts(session, [row.oa_item_key for row in manifests])
+    if task_facts is None:
+        task_facts = _latest_done_task_facts(session, [row.oa_item_key for row in manifests])
 
     result: dict[int, tuple[str, str, str | None]] = {}
-    for mid, processing_status, key in manifests:
+    for row in manifests:
+        mid, processing_status, key = row.id, row.processing_status, row.oa_item_key
         item_facts = facts_by_key.get(key, {})
-        phase = "markdown" if processing_status in {"downloaded", "no_attachment"} else "download"
-        task = task_facts.get(key, {}).get(phase)
-        state, reason = _classify_done_item(
-            processing_status=processing_status,
-            has_success_item_index=item_facts.get("status") == "complete",
-            markdown_failed=item_facts.get("status") == "failed" or bool(item_facts.get("unsupported")),
-            task_status=task[0] if task else None,
-            task_phase=phase if task else None,
-        )
-        if processing_status != "depth_limit_reached":
-            if item_facts.get("status") == "excluded":
-                state, reason = "excluded", None
-            elif item_facts.get("status") == "needs_review" and state != "waiting_markdown":
-                state, reason = "attention", item_facts["reason"]
-        result[mid] = (state, _SIMPLE_DONE_LABELS[state], reason)
+        result[mid] = _done_state(processing_status, item_facts, task_facts.get(key, {}))
     return result
 
 
-def _done_summary(session: Session, schedule: dict, *, items=None, facts=None) -> dict[str, Any]:
+def _done_summary(
+    session: Session, schedule: dict, *, items=None, facts=None, manifests=None, task_facts=None,
+) -> dict[str, Any]:
     """聚合已办知识库业务口径（spec §4.1-§4.2 / §5）。"""
-    manifests = session.execute(
-        select(OAManifestItem.id, OAManifestItem.processing_status, OAManifestItem.no_attachment_confirmed)
-    ).all()
+    if manifests is None:
+        manifests = session.execute(
+            select(
+                OAManifestItem.id,
+                OAManifestItem.processing_status,
+                OAManifestItem.no_attachment_confirmed,
+                OAManifestItem.oa_item_key,
+            )
+        ).all()
 
     archive_complete = sum(
-        1 for _, ps, confirmed in manifests
-        if ps == "downloaded" or ps == "no_attachment" and confirmed
+        1 for row in manifests
+        if row.processing_status == "downloaded" or row.processing_status == "no_attachment" and row.no_attachment_confirmed
     )
-    no_attachment = sum(1 for _, ps, _ in manifests if ps == "no_attachment")
+    no_attachment = sum(1 for row in manifests if row.processing_status == "no_attachment")
     waiting_download_items = sum(
-        1 for _, ps, _ in manifests if ps in {"discovered", "pending_download", "processing"}
+        1 for row in manifests if row.processing_status in {"discovered", "pending_download", "processing"}
     )
     download_issue_items = sum(
-        1 for _, ps, confirmed in manifests
-        if ps in {"download_failed", "auth_required", "partial", "depth_limit_reached"}
-        or ps == "no_attachment" and not confirmed
+        1 for row in manifests
+        if row.processing_status in {"download_failed", "auth_required", "partial", "depth_limit_reached"}
+        or row.processing_status == "no_attachment" and not row.no_attachment_confirmed
     )
 
     if items is None:
         items = list(session.scalars(select(OAItem).where(OAItem.source_channel == "done")))
     if facts is None:
         facts = delivery_facts_map(session, items)
-    status_map = _done_simple_status_map(session, items=items, facts=facts)
+    if task_facts is None:
+        task_facts = _latest_done_task_facts(session, [row.oa_item_key for row in manifests])
+    status_map = _done_simple_status_map(
+        session, items=items, facts=facts, manifests=manifests, task_facts=task_facts,
+    )
 
     state_counts: dict[str, int] = {state: 0 for state in _SIMPLE_DONE_LABELS}
     failed_items = 0
     review_items = 0
-    for mid, _, _ in manifests:
-        state, _label, reason = status_map[mid]
+    for row in manifests:
+        state, _label, reason = status_map[row.id]
         state_counts[state] += 1
         if state == "attention":
             if reason and ("复核" in reason or "层级" in reason):
@@ -203,9 +225,19 @@ def _done_summary(session: Session, schedule: dict, *, items=None, facts=None) -
     oa_total = len(manifests)
     excluded = state_counts["excluded"]
     published_items = state_counts["completed"]
-    markdown_ready_items = _markdown_ready_count(session)
+    markdown_ready_items = sum(
+        value["successful"] > 0 and value["status"] != "excluded" for value in facts.values()
+    )
     queued_items = state_counts["waiting_markdown"]
-    running_items = sum(value["status"] == "working" for value in facts.values())
+    # Pre-pipeline parser jobs have no queue row. Count those only when
+    # a newer delivery task does not already specify the current state.
+    running_keys = {item.oa_item_key for item in items if facts[item.id]["status"] == "working"}
+    running_items = sum(
+        status_map[row.id][0] == "waiting_markdown"
+        and (task[0] == "running" if (task := task_facts.get(row.oa_item_key, {}).get("markdown"))
+             else row.oa_item_key in running_keys)
+        for row in manifests
+    )
     queued_items = max(0, queued_items - running_items)
 
     attention_count = failed_items + review_items
@@ -245,25 +277,19 @@ def _done_summary(session: Session, schedule: dict, *, items=None, facts=None) -
     }
 
 
-def _markdown_ready_count(session: Session) -> int:
-    return session.scalar(
-        select(func.count(func.distinct(OAItem.id)))
-        .select_from(OAItem)
-        .join(ArchivedFile, ArchivedFile.oa_item_id == OAItem.id)
-        .join(MarkdownExport, MarkdownExport.source_file_id == ArchivedFile.id)
-        .where(MarkdownExport.status == "success")
-    ) or 0
-
-
-def _workflow_summaries(session: Session, settings: Settings, schedule: dict, *, items=None, facts=None) -> dict[str, dict]:
+def _workflow_summaries(
+    session: Session, settings: Settings, schedule: dict, *, items=None, facts=None, manifests=None, task_facts=None,
+) -> dict[str, dict]:
     """Keep raw archive progress separate from complete Markdown delivery."""
-    manifests = list(session.scalars(select(OAManifestItem)))
+    if manifests is None:
+        manifests = list(session.scalars(select(OAManifestItem)))
     if items is None:
         items = list(session.scalars(select(OAItem).where(OAItem.source_channel == "done")))
     if facts is None:
         facts = delivery_facts_map(session, items)
     facts_by_key = {item.oa_item_key: facts[item.id] for item in items}
-    task_facts = _latest_done_task_facts(session, [row.oa_item_key for row in manifests])
+    if task_facts is None:
+        task_facts = _latest_done_task_facts(session, [row.oa_item_key for row in manifests])
     archive_complete = [row for row in manifests if row.processing_status == "downloaded" or row.processing_status == "no_attachment" and row.no_attachment_confirmed]
     archive_excluded = sum(row.processing_status == "skipped" for row in manifests)
     archive_failed = sum(
@@ -308,20 +334,28 @@ def _workflow_summaries(session: Session, settings: Settings, schedule: dict, *,
             else item_facts["status"]
         )
         states[state] += 1
+    eligible = [value for value in facts.values() if value["status"] != "excluded"]
     complete_ids = [item_id for item_id, value in facts.items() if value["status"] == "complete"]
-    markdown_last_success = session.scalar(select(func.max(MarkdownExport.generated_at)).where(
-        MarkdownExport.oa_item_id.in_(complete_ids), MarkdownExport.document_kind == "item_index",
-        MarkdownExport.status == "success",
-    ))
+    markdown_last_success = None
+    if complete_ids:
+        # One bound JSON array keeps this aggregate below SQLite's parameter limit.
+        completed = func.json_each(json.dumps(complete_ids)).table_valued("value")
+        # Libraries without item indexes publish only attachments.
+        kind = "item_index" if facts[complete_ids[0]].get("index_required", True) else "attachment"
+        markdown_last_success = session.scalar(select(func.max(MarkdownExport.generated_at)).where(
+            MarkdownExport.oa_item_id.in_(select(completed.c.value)), MarkdownExport.document_kind == kind,
+            MarkdownExport.status == "success",
+        ))
     markdown = {
         "enabled": settings.markdown_export.enabled and settings.processing.enabled,
         "total": sum(states.values()), "eligible": sum(states.values()) - states["excluded"],
         "complete": states["complete"], "pending": states["pending"],
         "failed": states["failed"], "excluded": states["excluded"],
         "working": states["working"], "partial": states["partial"], "review": states["needs_review"],
-        "expected_files": sum(value["expected"] for value in facts.values()),
-        "successful_files": sum(value["successful"] for value in facts.values()),
-        "unsupported_files": sum(value["unsupported"] for value in facts.values()),
+        "expected_files": sum(value["expected"] for value in eligible),
+        "successful_files": sum(value["successful"] for value in eligible),
+        "unsupported_files": sum(value["unsupported"] for value in eligible),
+        "failed_files": sum(value["failed"] for value in eligible),
         "last_success_at": markdown_last_success.isoformat() if markdown_last_success else None,
         "last_scan_at": schedule.get("last_scan_at"), "next_run_at": None,
     }
@@ -370,15 +404,15 @@ def _pending_summary(session: Session, settings: Settings, schedule: dict) -> di
             SummaryVersion.model_name == "deterministic-fallback",
         )
     ) or 0
-    failed_v = set(session.scalars(
-        select(func.distinct(SummaryVersion.logical_item_id))
+    failed_versions = (
+        select(SummaryVersion.logical_item_id)
         .where(SummaryVersion.summary_kind == "pending", SummaryVersion.status == "failed")
-    ).all())
-    failed_j = set(session.scalars(
-        select(func.distinct(SummaryJob.logical_item_id))
+    )
+    failed_jobs = (
+        select(SummaryJob.logical_item_id)
         .where(SummaryJob.summary_kind == "pending", SummaryJob.status == "failed")
-    ).all())
-    model_failed = len(failed_v | failed_j)
+    )
+    model_failed = session.scalar(select(func.count()).select_from(failed_versions.union(failed_jobs).subquery()))
 
     oa_pending_count = session.scalar(
         select(func.count())
@@ -439,50 +473,6 @@ def _pending_summary(session: Session, settings: Settings, schedule: dict) -> di
         "feishu_failed": feishu_failed,
         "feishu_unknown": feishu_unknown,
         "last_feishu_success_at": last_feishu_success_at,
-    }
-
-
-def _oa_activity_card(base: dict, schedule: dict) -> dict[str, Any]:
-    """隐私安全的 OA 后台活动卡，不含标题或凭据（spec §5 / §8）。"""
-    runtime = base.get("worker_runtime") or {}
-    daily=schedule.get('daily_done',{})
-    if daily.get('status')=='auth_required':
-        return {'status':'disconnected','label':'每日已办更新等待 OA 登录',
-                'detail':'请在本机完成 OA 登录，系统会沿用断点继续同步、下载并转换分类。',
-                'heartbeat_at':daily.get('heartbeat_at'),'progress_current':None,'progress_total':None}
-    if runtime.get("status") == "logging_in":
-        return {
-            "status": "logging_in", "label": "正在登录 OA",
-            "detail": runtime.get("activity") or "正在验证 OA 登录",
-            "heartbeat_at": runtime.get("heartbeat_at"), "progress_current": None,
-            "progress_total": None,
-        }
-    if runtime.get("status") == "idle":
-        return {
-            "status": "disconnected", "label": "OA 已退出",
-            "detail": runtime.get("activity") or "当前未登录 OA，等待下次定时任务",
-            "heartbeat_at": runtime.get("heartbeat_at"), "progress_current": None,
-            "progress_total": None,
-        }
-    worker = base.get("worker") or {}
-    activity = runtime.get("activity") or _OA_JOB_ACTIVITY.get(worker.get("type"))
-    if activity:
-        return {
-            "status": "working", "label": "正在处理 OA 工作",
-            "detail": activity, "heartbeat_at": runtime.get("heartbeat_at") or worker.get("heartbeat_at"),
-            "progress_current": worker.get("progress_current"), "progress_total": worker.get("progress_total"),
-        }
-    login = schedule.get("oa_login") or {}
-    if login.get("status") == "authenticated":
-        return {
-            "status": "authenticated", "label": "OA 登录已验证",
-            "detail": "当前没有 OA 任务，等待下次定时检查", "heartbeat_at": login.get("checked_at"),
-            "progress_current": None, "progress_total": None,
-        }
-    return {
-        "status": "unknown", "label": "OA 登录状态尚未确认",
-        "detail": "Worker 正在等待任务或下一次定时检查", "heartbeat_at": runtime.get("heartbeat_at"),
-        "progress_current": None, "progress_total": None,
     }
 
 
@@ -568,46 +558,52 @@ def local_delivery_progress(settings: Settings, session=None) -> dict[str, Any]:
         return {'available': False, 'message': '批量台账暂不可读或统计不一致，请稍后刷新'}
 
 
-def simple_status(settings: Settings) -> dict[str, Any]:
+def simple_status(settings: Settings, *, engine=None) -> dict[str, Any]:
     """聚合极简业务状态。只读数据库与本地调度事实，不触碰任何 OA 内容。"""
-    engine = create_db_engine(settings.database_path)
-    try:
-        with Session(engine) as session:
-            schedule = schedule_status(settings)
-            base = dashboard_status(settings)
-            items = list(session.scalars(select(OAItem).where(OAItem.source_channel == "done")))
-            facts = delivery_facts_map(session, items)
-            done = _done_summary(session, schedule, items=items, facts=facts)
-            pending = _pending_summary(session, settings, schedule)
-            oa_activity = _oa_activity_card(base, schedule)
-            workflows = _workflow_summaries(session, settings, schedule, items=items, facts=facts)
-            attention = _attention_list({"failed_items": workflows["archive"]["failed"]}, pending)
-            for count, status, label in (
-                (workflows["markdown"]["failed"], "failed", "Markdown 交付失败"),
-                (workflows["markdown"]["review"], "needs_review", "文档交付需人工核对"),
-                (workflows["markdown"]["partial"], "partial", "Markdown 部分交付"),
-            ):
-                if count:
-                    matches = [row for row in facts.values() if row["status"] == status]
-                    breakdown = None
-                    if status == "needs_review":
-                        source = sum(row["reason"] == "分类需要人工复核" for row in matches)
-                        converted = sum(row["reason"] == "分类需要人工复核" and 0 < row["expected"] == row["successful"] for row in matches)
-                        breakdown = f"来源待核对 {source} 项，其中 {converted} 项附件已全部转为 Markdown。原件证据待核对 {len(matches) - source} 项。"
-                    elif status == "partial":
-                        unsupported = sum(row["unsupported"] > 0 for row in matches)
-                        breakdown = f"{unsupported} 项含暂不支持转换的附件；其余 {len(matches) - unsupported} 项缺少有效附件输出或索引。"
-                    attention.append({"label": f"{count} 项{label}", "detail": breakdown, "severity": "warning" if status == "partial" else "error", "jump": "markdown", "filter": status})
-            overall_status = _overall_status(done, pending, attention)
-            return {
-                "generated_at": datetime.now(timezone.utc).isoformat(),
-                "overall_status": overall_status,
-                "done": done,
-                "pending": pending,
-                **workflows,
-                "oa_activity": oa_activity,
-                "attention": attention,
-                "local_delivery": local_delivery_progress(settings, session),
-            }
-    finally:
-        engine.dispose()
+    with managed_session(settings, engine) as session:
+        schedule = schedule_status(settings, session=session, include_system_info=False)
+        base = worker_activity(settings, session)
+        manifests = session.execute(select(OAManifestItem.id, OAManifestItem.oa_item_key,
+                                           OAManifestItem.processing_status, OAManifestItem.no_attachment_confirmed)).all()
+        items, facts = done_overview_facts(session)
+        task_facts = _latest_done_task_facts(session)
+        done = _done_summary(
+            session, schedule, items=items, facts=facts, manifests=manifests, task_facts=task_facts,
+        )
+        pending = _pending_summary(session, settings, schedule)
+        oa_activity = oa_activity_card(base, schedule)
+        workflows = _workflow_summaries(
+            session, settings, schedule, items=items, facts=facts, manifests=manifests, task_facts=task_facts,
+        )
+        attention = _attention_list({"failed_items": workflows["archive"]["failed"]}, pending)
+        for count, status, label in (
+            (workflows["markdown"]["failed"], "failed", "Markdown 交付失败"),
+            (workflows["markdown"]["review"], "needs_review", "文档交付需人工核对"),
+            (workflows["markdown"]["partial"], "partial", "Markdown 部分交付"),
+        ):
+            if count:
+                matches = [row for row in facts.values() if row["status"] == status]
+                breakdown = None
+                if status == "needs_review":
+                    source = sum(row["reason"] == "分类需要人工复核" for row in matches)
+                    converted = sum(row["reason"] == "分类需要人工复核" and 0 < row["expected"] == row["successful"] for row in matches)
+                    breakdown = f"来源待核对 {source} 项，其中 {converted} 项附件已全部转为 Markdown。原件证据待核对 {len(matches) - source} 项。"
+                elif status == "partial":
+                    unsupported = sum(row["unsupported"] > 0 for row in matches)
+                    breakdown = f"{unsupported} 项含暂不支持转换的附件；其余 {len(matches) - unsupported} 项缺少有效附件输出或索引。"
+                attention.append({"label": f"{count} 项{label}", "detail": breakdown, "severity": "warning" if status == "partial" else "error", "jump": "markdown", "filter": status})
+        check = integrity_snapshot(settings)
+        overall_status = _overall_status(done, pending, attention)
+        if check and any(value for key, value in check.items() if key not in {"checked", "checked_at"}):
+            overall_status = "attention"
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "overall_status": overall_status,
+            "done": done,
+            "pending": pending,
+            **workflows,
+            "oa_activity": oa_activity,
+            "attention": attention,
+            "local_delivery": local_delivery_progress(settings, session),
+            **({"integrity_check": check} if check else {}),
+        }

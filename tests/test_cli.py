@@ -122,11 +122,11 @@ def test_classified_candidate_build_cli_runs_only_after_completed_semantic_run(
 
 
 def test_oa_detail_url_preserves_the_seeyon_application_prefix() -> None:
-    assert _oa_detail_url("https://oa.synthetic", "/govdoc/govdoc.do?method=summary") == (
-        "https://oa.synthetic/seeyon/govdoc/govdoc.do?method=summary"
+    assert _oa_detail_url("https://oa.synthetic.invalid", "/govdoc/govdoc.do?method=summary") == (
+        "https://oa.synthetic.invalid/seeyon/govdoc/govdoc.do?method=summary"
     )
-    assert _oa_detail_url("https://oa.synthetic", "/seeyon/meeting.do?method=mydetail") == (
-        "https://oa.synthetic/seeyon/meeting.do?method=mydetail"
+    assert _oa_detail_url("https://oa.synthetic.invalid", "/seeyon/meeting.do?method=mydetail") == (
+        "https://oa.synthetic.invalid/seeyon/meeting.do?method=mydetail"
     )
 
 
@@ -153,6 +153,43 @@ def test_init_is_idempotent_and_status_works(config_file: Path, migration_head: 
     status = runner.invoke(app, ["status", "--config", str(config_file)])
     assert status.exit_code == 0
     assert json.loads(status.output)["schema"] == migration_head
+
+
+def test_status_closes_pool_after_query_failure(config_file, monkeypatch):
+    from sqlalchemy import event
+    from oa_knowledge.ops import cli
+
+    assert runner.invoke(app, ["init", "--config", str(config_file)]).exit_code == 0
+    engine = create_db_engine(load_settings(config_file).database_path)
+    pool = engine.pool
+    monkeypatch.setattr(cli, "create_readonly_engine", lambda path: engine)
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def interrupt_count(connection, cursor, statement, parameters, context, executemany):
+        if "count(" in statement.lower():
+            raise RuntimeError("synthetic count failure")
+
+    result = runner.invoke(app, ["status", "--config", str(config_file)])
+    assert isinstance(result.exception, RuntimeError)
+    assert str(result.exception) == "synthetic count failure"
+    assert pool.checkedout() == 0
+    assert engine.pool is not pool
+
+
+def test_status_preserves_rollback_journal_archive(config_file):
+    import sqlite3
+    from contextlib import closing
+
+    assert runner.invoke(app, ["init", "--config", str(config_file)]).exit_code == 0
+    path = load_settings(config_file).database_path
+    with closing(sqlite3.connect(path)) as connection:
+        assert connection.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    original = path.read_bytes()
+    for command in (["status"], ["schedule", "status"], ["notifications", "status"]):
+        result = runner.invoke(app, [*command, "--config", str(config_file)])
+        assert result.exit_code == 0, result.output
+        assert path.read_bytes() == original
+        assert not Path(str(path) + "-wal").exists()
 
 
 def test_backfill_mvp_cli_exposes_sample_and_full_modes() -> None:
@@ -314,9 +351,9 @@ def test_bounded_manifest_run_falls_back_to_current_list_row_when_direct_detail_
             observed["list_click"] = True
             raise RuntimeError("synthetic list click must not be primary")
 
-    monkeypatch.setattr("oa_knowledge.cli.BrowserSession", FakeBrowser)
-    monkeypatch.setattr("oa_knowledge.cli.DoneAdapter", FakeDone)
-    monkeypatch.setattr("oa_knowledge.cli.CollaborationDetailAdapter", FakeDetail)
+    monkeypatch.setattr("oa_knowledge.collector.done_manifest_cli.BrowserSession", FakeBrowser)
+    monkeypatch.setattr("oa_knowledge.collector.done_manifest_cli.DoneAdapter", FakeDone)
+    monkeypatch.setattr("oa_knowledge.collector.done_manifest_cli.CollaborationDetailAdapter", FakeDetail)
 
     result = runner.invoke(app, [
         "manifest", "run", "--max-pages", "1", "--max-items", "1",
@@ -371,10 +408,10 @@ def test_manifest_run_reauthenticates_and_retries_the_same_item_after_session_ex
         proxy.archive_status = "archived"
         proxy.last_error = None
 
-    monkeypatch.setattr("oa_knowledge.cli.BrowserSession", FakeBrowser)
-    monkeypatch.setattr("oa_knowledge.cli.DoneAdapter", FakeDone)
-    monkeypatch.setattr("oa_knowledge.cli.CollaborationDetailAdapter", FakeDetail)
-    monkeypatch.setattr("oa_knowledge.cli.archive_collaboration_detail", archive_as_no_attachment)
+    monkeypatch.setattr("oa_knowledge.collector.done_manifest_cli.BrowserSession", FakeBrowser)
+    monkeypatch.setattr("oa_knowledge.collector.done_manifest_cli.DoneAdapter", FakeDone)
+    monkeypatch.setattr("oa_knowledge.collector.done_manifest_cli.CollaborationDetailAdapter", FakeDetail)
+    monkeypatch.setattr("oa_knowledge.collector.done_manifest_cli.archive_collaboration_detail", archive_as_no_attachment)
 
     result = runner.invoke(app, [
         "manifest", "run", "--max-pages", "1", "--max-items", "1",
@@ -429,6 +466,23 @@ def test_operational_errors_redact_credentials() -> None:
 def test_missing_database_has_nonzero_exit(config_file: Path) -> None:
     assert runner.invoke(app, ["status", "--config", str(config_file)]).exit_code == 1
     assert runner.invoke(app, ["audit", "--config", str(config_file)]).exit_code == 1
+
+
+def test_monitoring_commands_leave_missing_archive_uninitialized(config_file: Path) -> None:
+    database = load_settings(config_file).database_path
+    for command in ("schedule", "notifications"):
+        result = runner.invoke(app, [command, "status", "--config", str(config_file)])
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.output)
+        if command == "schedule":
+            assert payload == []
+        else:
+            assert payload["counts"] == {}
+            assert payload["last_success_at"] is None
+            assert payload["last_error_at"] is None
+            assert payload["last_error_code"] is None
+            assert payload["feishu_state"] in {"disabled", "missing_webhook"}
+        assert not database.exists()
 
 
 def test_notifications_status_reports_state(config_file: Path) -> None:
@@ -506,8 +560,8 @@ def test_pending_discover_persists_bounded_synthetic_rows(config_file: Path, mon
             assert limit == 3 and max_pages == 1
             return PendingDiscovery((item,), 1, 1, 1, 1, 1)
 
-    monkeypatch.setattr("oa_knowledge.cli.BrowserSession", FakeBrowser)
-    monkeypatch.setattr("oa_knowledge.cli.PendingAdapter", FakeAdapter)
+    monkeypatch.setattr("oa_knowledge.collector.pending_cli.BrowserSession", FakeBrowser)
+    monkeypatch.setattr("oa_knowledge.collector.pending_cli.PendingAdapter", FakeAdapter)
     result = runner.invoke(app, ["pending", "discover", "--limit", "3", "--config", str(config_file)])
 
     assert result.exit_code == 0, result.output
@@ -534,8 +588,8 @@ def test_pending_discover_accepts_complete_list_bounds(config_file: Path, monkey
             assert limit == 30 and max_pages == 2
             return PendingDiscovery((), 2, 0, 30, 30, 2)
 
-    monkeypatch.setattr("oa_knowledge.cli.BrowserSession", FakeBrowser)
-    monkeypatch.setattr("oa_knowledge.cli.PendingAdapter", FakeAdapter)
+    monkeypatch.setattr("oa_knowledge.collector.pending_cli.BrowserSession", FakeBrowser)
+    monkeypatch.setattr("oa_knowledge.collector.pending_cli.PendingAdapter", FakeAdapter)
     result = runner.invoke(app, [
         "pending", "discover", "--limit", "30", "--max-pages", "2",
         "--config", str(config_file),
@@ -560,7 +614,7 @@ def test_pending_identity_inspection_accepts_complete_pending_count(config_file:
         def __exit__(self, *_args): return None
         def login_with_saved_credentials(self, _seconds): return LoginState.AUTHENTICATED
 
-    monkeypatch.setattr("oa_knowledge.cli.BrowserSession", FakeBrowser)
+    monkeypatch.setattr("oa_knowledge.collector.pending_cli.BrowserSession", FakeBrowser)
     result = runner.invoke(app, [
         "pending", "inspect-identities", "--limit", "30", "--config", str(config_file),
     ])
@@ -625,7 +679,7 @@ def test_batch_discover_skips_batch_that_is_already_ready(config_file: Path, mon
         def __init__(self, *_args, **_kwargs):
             raise AssertionError("browser started for an already-discovered batch")
 
-    monkeypatch.setattr("oa_knowledge.cli.BrowserSession", BrowserMustNotStart)
+    monkeypatch.setattr("oa_knowledge.batch_cli.BrowserSession", BrowserMustNotStart)
     result = runner.invoke(app, [
         "batch", "discover", "already-discovered", "--config", str(config_file),
     ])
@@ -682,9 +736,9 @@ def test_batch_run_stops_after_first_item_failure(config_file: Path, monkeypatch
         def __init__(self, *_args, **_kwargs): pass
         def capture(self, *_args, **_kwargs): raise RuntimeError("synthetic capture failure")
 
-    monkeypatch.setattr("oa_knowledge.cli.BrowserSession", FakeBrowser)
-    monkeypatch.setattr("oa_knowledge.cli.DoneAdapter", FakeDone)
-    monkeypatch.setattr("oa_knowledge.cli.CollaborationDetailAdapter", FakeDetail)
+    monkeypatch.setattr("oa_knowledge.batch_cli.BrowserSession", FakeBrowser)
+    monkeypatch.setattr("oa_knowledge.batch_cli.DoneAdapter", FakeDone)
+    monkeypatch.setattr("oa_knowledge.batch_cli.CollaborationDetailAdapter", FakeDetail)
     result = runner.invoke(app, [
         "batch", "run", "stop-first-failure", "--max-items", "2",
         "--time-budget-seconds", "60", "--config", str(config_file),

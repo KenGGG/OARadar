@@ -5,8 +5,8 @@ from test_archive_classification import specification
 
 
 def test_parenthetical_party_alias_and_formal_header_are_one_institution():
-    formal = '中共澄川国际生物岛（中以合作区）委员会'
-    title = '澄川国际生物岛（中以合作区）党委关于合成事项的通知'
+    formal = '中共澄川国际生态岛（合创合作区）委员会'
+    title = '澄川国际生态岛（合创合作区）党委关于合成事项的通知'
     body = formal+'文件\n'+title+'\n合成正文\n'+formal+'\n2026年11月5日'
     assert {n for n, _ in _external_evidence(ArchiveRules(specification()), title, [], [body])} == {formal}
 
@@ -28,14 +28,14 @@ def test_trade_council_administrative_dual_label_is_separate_from_party_source()
 
 
 def test_dated_printing_office_is_a_fallback_not_an_additional_issuer():
-    office = '中共澄川市委办公厅综合二处'
+    office = '甲地合成办公厅二处'
     body = '合成讲话\n合成正文\n'+office+'2026年11月5日印发'
-    assert {n for n, _ in _external_evidence(ArchiveRules(specification()), '', [], [body])} == {office}
+    assert {n for n, _ in _external_evidence(ArchiveRules(specification()), '', [], [body], extra_explicit_names=(office,))} == {office}
     primary = '澄川市合成局关于合成事项的通知\n合成正文\n澄川市合成局\n2026年11月5日\n'+office+'2026年11月5日印发'
-    assert {n for n, _ in _external_evidence(ArchiveRules(specification()), '', [], [primary])} == {'澄川市合成局'}
+    assert {n for n, _ in _external_evidence(ArchiveRules(specification()), '', [], [primary], extra_explicit_names=(office,))} == {'澄川市合成局'}
 
 
-@pytest.mark.parametrize('title', ['根据澄川国际生物岛（中以合作区）党委关于合成事项的通知办理',
+@pytest.mark.parametrize('title', ['根据澄川国际生态岛（合创合作区）党委关于合成事项的通知办理',
     '关于报送《星浦区贸促会（澄川开发区贸促会）党组关于合成事项的通知》反馈的请示'])
 def test_citations_are_not_institution_headings(title):
     assert not _external_evidence(ArchiveRules(specification()), title, [], [])

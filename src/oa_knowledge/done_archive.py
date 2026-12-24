@@ -78,6 +78,12 @@ def verify_done_archive(session: Session, settings, oa_item_key: str) -> Archive
             return ArchiveVerification("failed", "ARCHIVE_HASH_MISMATCH")
 
     attachment_files = [file for file in files if file.file_role in ATTACHMENT_ROLES]
+    signature = archive_content_signature(manifest, item, files)
+    return ArchiveVerification("verified" if attachment_files else "no_attachment", content_signature=signature)
+
+
+def archive_content_signature(manifest, item, files) -> str:
+    """Keep both delivery entry points on the existing verified-archive key format."""
     metadata = {
         "manifest": manifest.discovery_hash,
         "item_content": item.content_sha256,
@@ -86,7 +92,6 @@ def verify_done_archive(session: Session, settings, oa_item_key: str) -> Archive
             for file in sorted(files, key=lambda row: (row.id, row.file_role, row.attachment_key))
         ],
     }
-    signature = hashlib.sha256(
+    return hashlib.sha256(
         json.dumps(metadata, ensure_ascii=False, separators=(",", ":"), sort_keys=True).encode("utf-8")
     ).hexdigest()
-    return ArchiveVerification("verified" if attachment_files else "no_attachment", content_signature=signature)

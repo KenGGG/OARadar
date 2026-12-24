@@ -70,9 +70,9 @@ def _result(*, confidence: float = 0.96) -> SemanticClassificationResult:
         cache_hit=False, rejection_code=None, model="agnes-2.0-flash",
         outcome=SemanticOutcome.model_validate({
             "classification_status": "classified", "content_origin": "external", "flow_type": "external_inbound",
-            "canonical_issuer": "示例市工业和信息化局", "business_category": None, "document_type": "通知",
+            "canonical_issuer": "澄川市工业和信息化局", "business_category": None, "document_type": "通知",
             "confidence": confidence, "review_current": "classify",
-            "evidence": [{"source": "附件01", "type": "signature", "summary": "文尾落款为示例市工业和信息化局"}],
+            "evidence": [{"source": "附件01", "type": "signature", "summary": "文尾落款为澄川市工业和信息化局"}],
             "reason": "落款可识别发文机关。",
         }),
     )
@@ -80,7 +80,7 @@ def _result(*, confidence: float = 0.96) -> SemanticClassificationResult:
 
 def _package(_key: str) -> tuple[SemanticPackage, AgnesEligibility]:
     return (
-        SemanticPackage("done:one", "公开通知", "澄工信函〔2025〕18号", ("通知.pdf",), (("附件01", "公开通知\n示例市工业和信息化局"),), ("a" * 64,), None),
+        SemanticPackage("done:one", "公开通知", "澄工信函〔2025〕18号", ("通知.pdf",), (("附件01", "公开通知\n澄川市工业和信息化局"),), ("a" * 64,), None),
         AgnesEligibility("allowed", "external_public_formal_document"),
     )
 
@@ -100,7 +100,7 @@ def test_semantic_run_adopts_high_confidence_review_resolution() -> None:
         current = session.scalar(select(ClassificationDecision).where(ClassificationDecision.oa_item_key == "done:one", ClassificationDecision.is_current.is_(True)))
         assert current.version == 2
         assert current.decision_source == "agnes"
-        assert current.canonical_issuer == "示例市工业和信息化局"
+        assert current.canonical_issuer == "澄川市工业和信息化局"
         assert json.loads(current.classification_reason_json)["prompt_version"] == "agnes-classifier-v1.1"
         item = session.scalar(
             select(ClassificationRunItem)

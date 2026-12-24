@@ -9,9 +9,9 @@ def test_small_office_locks_are_skipped_without_skipping_real_members(tmp_path):
         archive.writestr('folder/synthetic.txt', b'synthetic business content')
     target = tmp_path / 'extracted'
     target.mkdir()
-    members = list(_members(source, target, {'files': 0, 'bytes': 0}, 0))
-    assert [name for name, _ in members] == ['folder/synthetic.txt']
-    assert members[0][1].read_bytes() == b'synthetic business content'
+    members = [(name, path.read_bytes()) for name, path in _members(source, target, {'files': 0, 'bytes': 0}, 0)]
+    assert members == [('folder/synthetic.txt', b'synthetic business content')]
+    assert not list(target.iterdir())
 
 
 def test_lock_name_alone_cannot_exclude_large_or_unrelated_content():

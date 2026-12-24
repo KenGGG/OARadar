@@ -86,3 +86,7 @@ class ResourceCoordinator:
                 session.execute(delete(ResourceLease).where(ResourceLease.id.in_(dead)))
             session.commit()
             return len(dead)
+
+
+class PipelineResourceBusyError(RuntimeError):
+    """A durable pipeline resource lease is currently held elsewhere."""

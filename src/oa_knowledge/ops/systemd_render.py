@@ -17,12 +17,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-TEMPLATE_DIR = REPO_ROOT / "scripts" / "systemd" / "templates"
+TEMPLATE_DIR = Path(__file__).with_name("templates")
+if not TEMPLATE_DIR.is_dir():
+    TEMPLATE_DIR = REPO_ROOT / "scripts" / "systemd" / "templates"
 
 UNIT_FILES = (
+    "oaradar-supervisor.service",
     "oaradar-web.service",
     "oaradar-worker.service",
     "oaradar-markdown-worker.service",
+    "oaradar-daily-done.service",
     "oaradar-hourly.service",
     "oaradar-hourly.timer",
     "oaradar-nightly.service",
@@ -90,7 +94,9 @@ def render_units(ctx: SystemdContext, template_dir: Path | None = None) -> dict[
     for name in UNIT_FILES:
         text = (template_dir / f"{name}.in").read_text(encoding="utf-8")
         for placeholder, value in subs.items():
-            text = text.replace(placeholder, value)
+            # In unit values %% denotes a literal percent. Template-owned
+            # specifiers such as %t still resolve in the service manager.
+            text = text.replace(placeholder, value.replace("%", "%%"))
         if "{{" in text:
             raise ValueError(f"unsubstituted placeholder remaining in {name}")
         rendered[name] = text
@@ -103,7 +109,7 @@ def write_units(ctx: SystemdContext, output_dir: Path | None = None) -> list[Pat
     written: list[Path] = []
     for name, content in render_units(ctx).items():
         path = output_dir / name
-        path.write_text(content, encoding="utf-8")
+        path.write_text(content, encoding="utf-8", newline="\n")
         written.append(path)
     return written
 

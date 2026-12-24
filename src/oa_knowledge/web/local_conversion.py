@@ -5,8 +5,8 @@ import json
 import os
 from datetime import datetime, timezone
 
-from sqlalchemy import select
-from oa_knowledge.db.models import ArchivedFile, OAManifestItem, OAItem, PipelineTask, ParseJob
+from sqlalchemy import distinct, func, select
+from oa_knowledge.db.models import ArchivedFile, ItemDeliveryProjection, OAManifestItem, OAItem, PipelineTask, ParseJob
 
 
 def read_pipeline_conversion(settings, session=None):
@@ -15,47 +15,91 @@ def read_pipeline_conversion(settings, session=None):
         if not settings.database_path.is_file():
             return None
         from sqlalchemy.orm import Session
-        from oa_knowledge.db.engine import create_db_engine
-        engine = create_db_engine(settings.database_path)
+        from oa_knowledge.db.engine import create_readonly_engine
+        engine = create_readonly_engine(settings.database_path)
         try:
             with Session(engine) as db:
                 return read_pipeline_conversion(settings, db)
         finally:
             engine.dispose()
-    tasks = list(session.scalars(select(PipelineTask).where(PipelineTask.queue_name == 'markdown_delivery').order_by(PipelineTask.id)))
-    if not tasks:
+    connection = session.connection()
+    if not connection.connection.driver_connection.in_transaction:
+        connection.exec_driver_sql("BEGIN")
+    delivery = PipelineTask.queue_name == 'markdown_delivery'
+    ranked = select(
+        PipelineTask.logical_item_key, PipelineTask.status,
+        func.row_number().over(partition_by=PipelineTask.logical_item_key,
+                               order_by=PipelineTask.id.desc()).label("position"),
+    ).where(delivery).subquery()
+    latest = ranked.c.position == 1
+    waiting = ranked.c.status.in_(("queued", "local_queued"))
+    latest_failure = latest & (ranked.c.status == "failed")
+    projection = ItemDeliveryProjection
+    (
+        scope, processed, failed, historical_failed, pending, waiting_items, running_count, paused,
+        failed_complete, failed_excluded, failed_unverified,
+    ) = session.execute(select(
+        func.count().filter(latest),
+        func.count().filter(latest & ranked.c.status.in_(("completed", "failed"))),
+        func.count().filter(latest_failure),
+        func.count().filter(ranked.c.status == "failed"),
+        func.count().filter(waiting),
+        func.count(distinct(ranked.c.logical_item_key)).filter(waiting),
+        func.count().filter(ranked.c.status == "running"),
+        func.count().filter(latest & (ranked.c.status == "paused")),
+        func.count().filter(latest_failure & (projection.status == "complete")),
+        func.count().filter(latest_failure & (projection.status == "excluded")),
+        func.count().filter(latest_failure & projection.status.is_(None)),
+    ).select_from(ranked).outerjoin(
+        projection, latest_failure & (projection.oa_item_key == ranked.c.logical_item_key)
+    )).one()
+    if not scope:
         return None
     now = datetime.now(timezone.utc)
-    latest = {task.logical_item_key: task for task in tasks}
-    waiting = [t for t in tasks if t.status in {'queued', 'local_queued'}]
-    running = [t for t in tasks if t.status == 'running']
-    failed = sum(t.status == 'failed' for t in latest.values())
+    running = session.execute(select(PipelineTask.stage, PipelineTask.payload_json, PipelineTask.logical_item_key)
+                              .where(delivery, PipelineTask.status == "running").order_by(PipelineTask.id)).all() if running_count else []
     heartbeat = None
     pid = None
     fresh = False
+    worker_mode = None
     alive = None
     try:
         raw = json.loads((settings.runtime_root / 'local-delivery-worker.json').read_text(encoding='utf8'))
         pid = int(raw['pid'])
+        if not 0 < pid < 2**31:
+            raise ValueError("invalid PID")
+        if raw.get("status") in ("maintenance", "migration_required"):
+            worker_mode = raw["status"]
         heartbeat = datetime.fromisoformat(raw['heartbeat_at'])
         age = (now - heartbeat).total_seconds()
-        fresh = 0 <= age <= 120
         alive = process_running(pid)
-    except (OSError, ValueError, TypeError, KeyError):
+        fresh = 0 <= age <= 120
+    except (OSError, ValueError, TypeError, KeyError, OverflowError):
         pass
     checkpoints = 0
     checkpoint_at = None
     for task in running:
-        file_ids = json.loads(task.payload_json or '{}').get('repair_file_ids')
-        if file_ids is None:
-            file_ids = list(session.scalars(select(ArchivedFile.id).join(OAItem).where(
-                OAItem.oa_item_key == task.logical_item_key).limit(32)))
-        for file_id in file_ids[:32]:
-            source = session.get(ArchivedFile, file_id)
-            job = session.scalar(select(ParseJob).where(ParseJob.file_id == file_id).order_by(ParseJob.id.desc()))
-            if source is None or job is None:
-                continue
-            work = settings.parse_work_root / 'parse' / str(source.content_object_id) / f'artifact-{job.id}'
+        if task.stage != "parse":
+            continue
+        try:
+            payload = json.loads(task.payload_json or "{}")
+        except (TypeError, ValueError):
+            payload = {}
+        file_ids = payload.get("repair_file_ids") if isinstance(payload, dict) else None
+        # A single bounded query per active parser avoids a pair of queries for
+        # every attachment. Ignore checkpoints from other items and old jobs.
+        jobs = (
+            select(ArchivedFile.content_object_id, func.max(ParseJob.id))
+            .join(OAItem, OAItem.id == ArchivedFile.oa_item_id)
+            .join(ParseJob, ParseJob.file_id == ArchivedFile.id)
+            .where(OAItem.oa_item_key == task.logical_item_key, ArchivedFile.content_object_id.is_not(None))
+            .group_by(ArchivedFile.id).order_by(ArchivedFile.id).limit(32)
+        )
+        if isinstance(file_ids, list):
+            ids = [value for value in file_ids[:32] if type(value) is int and 0 < value < 2**63]
+            jobs = jobs.where(ArchivedFile.id.in_(ids))
+        for object_id, job_id in session.execute(jobs):
+            work = settings.parse_work_root / "parse" / str(object_id) / f"artifact-{job_id}"
             for path in work.rglob('member-result.json'):
                 try:
                     stamp = path.stat().st_mtime
@@ -65,15 +109,23 @@ def read_pipeline_conversion(settings, session=None):
                 checkpoint_at = max(checkpoint_at or stamp, stamp)
     progress_age = now.timestamp() - checkpoint_at if checkpoint_at else None
     suspected = bool(running and progress_age is not None and progress_age > max(1800, settings.mineru.read_timeout_seconds * 2))
-    pending = len(waiting)
-    status = ('stopped' if alive is False else 'unknown' if not fresh else
-              'blocked' if suspected else 'running' if running else 'waiting') if (running or pending) else ('blocked' if failed else 'finished')
-    return dict(available=True, live=True, source='pipeline', status=status,
-                stage=running[0].stage if running else 'waiting' if pending else 'finished',
-                scope_done_items=len(latest), processed=sum(t.status in {'completed', 'failed'} for t in latest.values()),
+    # A terminal failure is a delivery outcome, not evidence that a live queue stalled.
+    stage = running[0].stage if running else "waiting" if pending else "paused" if paused else "finished"
+    worker_state = ("stopped" if alive is False else "unknown" if heartbeat is None
+                    else "stale" if not fresh else "running" if alive else "heartbeat_only")
+    status = stage
+    if running or pending:
+        status = ("stopped" if alive is False else "unknown" if not fresh else
+                  "blocked" if suspected else "running" if running else "waiting")
+    if worker_mode and fresh and alive is not False:
+        status = worker_mode
+    return dict(available=True, live=True, source='pipeline', status=status, stage=stage,
+                worker_state=worker_state, paused=paused, failed_complete=failed_complete,
+                failed_excluded=failed_excluded, failed_unverified=failed_unverified,
+                failed_incomplete=failed - failed_complete - failed_excluded - failed_unverified,
+                scope_done_items=scope, processed=processed,
                 queued=pending, running=len(running), failed=failed,
-                historical_failed=sum(t.status == 'failed' for t in tasks),
-                waiting_items=len({t.logical_item_key for t in waiting}),
+                historical_failed=historical_failed, waiting_items=waiting_items,
                 worker_pid=pid, heartbeat_at=heartbeat.isoformat() if heartbeat else None,
                 updated_at=heartbeat.isoformat() if heartbeat else None, stale=not fresh,
                 member_checkpoints=checkpoints,
@@ -117,11 +169,13 @@ def read_local_conversion(settings, session=None):
         path = (root / reference['progress_relpath']).resolve()
         path.relative_to(root)
         raw = json.loads(path.read_text(encoding='utf8'))
+        if not isinstance(raw, dict):
+            raise ValueError("invalid progress")
         processed, total = raw.get('processed', 0), raw.get('total', 0)
         if any(type(v) is not int or v < 0 for v in (processed, total)) or processed > total:
             raise ValueError('invalid progress')
         pid = raw.get('pid')
-        if type(pid) is not int or pid <= 0:
+        if type(pid) is not int or not 0 < pid < 2**31:
             raise ValueError('invalid worker PID')
         updated = datetime.fromisoformat(raw['updated_at'])
         age = (datetime.now(timezone.utc) - updated).total_seconds()

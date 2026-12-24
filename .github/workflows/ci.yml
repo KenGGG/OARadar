@@ -9,7 +9,11 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -22,11 +26,19 @@ jobs:
         run: uv sync --locked --extra dev
       - name: Check public release boundary
         run: uv run python scripts/check_public_release.py
+      - name: Check code hygiene
+        run: uv run python scripts/check_code_hygiene.py
+      - name: Lint Python
+        run: uvx --from ruff==0.11.13 ruff check --select E9,F63,F7,F82,B012 src scripts tools tests
+      - name: Check all application modules with Pyflakes
+        run: uvx --from ruff==0.11.13 ruff check --select F src
+      - name: Check Python types
+        run: uvx --from mypy==1.16.1 --with types-PyYAML mypy --follow-imports=silent --ignore-missing-imports --check-untyped-defs src/oa_knowledge/classification/regional.py src/oa_knowledge/parsers/format_router.py src/oa_knowledge/markdown_export/paths.py
       - name: Run Python tests
         run: uv run python -m pytest
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "24"
           cache: npm
           cache-dependency-path: webui/package-lock.json
       - name: Install Web dependencies
@@ -35,6 +47,25 @@ jobs:
       - name: Check Web application
         working-directory: webui
         run: npm run check
+      - name: Lint Web application
+        working-directory: webui
+        run: npm run lint
+      - name: Run Web client tests
+        working-directory: webui
+        run: npm test
       - name: Build Web application
         working-directory: webui
         run: npm run build
+      - name: Build wheel and verify packaged resources
+        run: |
+          uv build --wheel --out-dir dist
+          uv run --no-sync python scripts/check_wheel_resources.py dist
+      - name: Install Chromium for browser workflows
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/oaradar-chromium
+        run: uv run python -m playwright install --with-deps chromium
+      - name: Run browser workflows with synthetic data
+        env:
+          OARADAR_BROWSER_TESTS: "1"
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/oaradar-chromium
+        run: uv run python -m pytest tests/test_webui_workflows.py tests/test_done_adapter.py tests/test_pending_adapter.py tests/test_pending_detail.py tests/test_detail_attachment_panel.py tests/test_review_attachment_labels.py

@@ -6,6 +6,10 @@ import os
 import subprocess
 from pathlib import Path
 
+import pytest
+
+pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Exercises the Linux deployment shell environment')
+
 
 def _executable(path: Path, source: str) -> None:
     path.write_text("#!/usr/bin/env python3\n" + source, encoding="utf-8")
@@ -27,8 +31,6 @@ if args[:2] == ['run', 'python']:
     os.execv(sys.executable, [sys.executable, *args[2:]])
 if args[:3] == ['run', 'oa', 'schedule']:
     print('[]')
-elif args[:4] == ['run', 'oa', 'knowledge', 'audit-handoff']:
-    print('{"pending": 0, "failed": 0}')
 elif args[:4] == ['run', 'oa', 'notifications', 'status']:
     print('{"feishu_state": "ready"}')
 """)
@@ -39,6 +41,10 @@ print('{"generated_at":"2026-01-01T00:00:00Z","overall_status":"ok",'
 """)
     config = tmp_path / "config.yaml"
     config.write_text(f"app:\n  data_root: {tmp_path}\nweb:\n  port: 2567\n", encoding="utf-8")
+    from oa_knowledge.config import load_settings
+    from oa_knowledge.db.migrate import upgrade_database
+
+    upgrade_database(load_settings(config).database_path)
     project = Path(__file__).resolve().parents[1]
     result = subprocess.run(
         ["bash", str(project / "scripts" / "healthcheck.sh")],
@@ -49,4 +55,5 @@ print('{"generated_at":"2026-01-01T00:00:00Z","overall_status":"ok",'
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "OK    simple-status" in result.stdout
+    assert "OK    markdown-queue" in result.stdout
     assert "WARN  simple-status" not in result.stdout

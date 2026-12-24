@@ -6,7 +6,7 @@ import pytest
 from oa_knowledge.archive.integrity import inspect_file
 from oa_knowledge.archive.manifest import ContainerManifest, ItemManifest
 from oa_knowledge.archive.naming import safe_filename, validate_relative_path
-from oa_knowledge.archive.writer import atomic_commit
+from oa_knowledge.archive.writer import atomic_commit, atomic_write_bytes
 
 
 def test_safe_filename_and_relative_path() -> None:
@@ -49,6 +49,17 @@ def test_valid_pdf_and_atomic_commit(tmp_path: Path) -> None:
     assert result.valid and len(result.sha256 or "") == 64
     destination = atomic_commit(source, tmp_path / "data", "raw/item/file.pdf")
     assert destination.read_bytes() == source.read_bytes()
+
+
+def test_deep_archive_path_round_trips_through_both_writers(tmp_path: Path) -> None:
+    nested = "/".join(["synthetic-" + "a" * 48] * 5)
+    relative = f"{nested}/document.bin"
+    source = atomic_write_bytes(b"first", tmp_path, relative)
+    atomic_write_bytes(b"replacement", tmp_path, relative)
+    assert source == tmp_path / relative
+    copied = atomic_commit(source, tmp_path, f"{nested}/copy.bin")
+    restored = atomic_commit(copied, tmp_path, "restored.bin")
+    assert restored.read_bytes() == b"replacement"
 
 
 def test_manifest_depth_limit() -> None:

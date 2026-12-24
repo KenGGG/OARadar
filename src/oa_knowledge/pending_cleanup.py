@@ -14,7 +14,7 @@ business files live under their own ``oa_items`` rows (``source_channel ==
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -22,8 +22,7 @@ from sqlalchemy.orm import Session
 
 from oa_knowledge.config import Settings
 from oa_knowledge.db.models import (
-    ArchivedFile, ContentObject, ItemOccurrence, ItemSnapshot, LogicalItem,
-    NotificationDelivery, OAItem, ParseArtifact, ParseJob, SourceAttachment,
+    ArchivedFile, ContentObject, ItemOccurrence, ItemSnapshot, NotificationDelivery, OAItem, SourceAttachment,
     SummaryEvidence, SummaryJob, SummaryVersion,
 )
 from oa_knowledge.storage_paths import resolve_data_path

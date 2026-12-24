@@ -178,6 +178,34 @@ def test_repeated_inventory_reads_new_source_total(setup, monkeypatch):
     assert job(worker.engine, second).status == "completed"
 
 
+def test_download_staging_does_not_hold_writer_or_commit_stale_plan(setup, monkeypatch):
+    settings, worker = setup
+    adapter = fake_browser(monkeypatch, [[item(1)], [item(2)]])
+    identity = collection.start_collection(settings, 'done_inventory')['id']
+    collection.run_inventory(worker, identity)
+    assert adapter.visited == [1, 2, 1]
+    classify = collection.classify_manifest_rows
+
+    def change_while_screening(session, *args, **kwargs):
+        classify(session, *args, **kwargs)
+        assert not session.connection().connection.driver_connection.in_transaction
+        with Session(worker.engine) as writer:
+            row = writer.scalar(select(OAManifestItem).where(OAManifestItem.oa_item_key == 'done:1'))
+            row.processing_status = 'skipped'
+            row.matched_exclusion_keyword = 'manual:synthetic'
+            writer.commit()
+
+    monkeypatch.setattr(collection, 'classify_manifest_rows', change_while_screening)
+    with pytest.raises(collection.CollectionBusy) as changed:
+        collection.start_collection(settings, 'done_download')
+    assert changed.value.reason == 'snapshot_changed'
+    with Session(worker.engine) as db:
+        assert db.scalar(select(OperationJob.id).where(OperationJob.job_type == 'done_download')) is None
+    monkeypatch.setattr(collection, 'classify_manifest_rows', classify)
+    download = collection.start_collection(settings, 'done_download')
+    assert json.loads(job(worker.engine, download['id']).parameters_json)['keys'] == ['done:2']
+
+
 def test_duplicate_source_rows_never_report_complete_or_allow_download(setup, monkeypatch):
     settings, worker = setup
     fake_browser(monkeypatch, [[item(1)], [item(1)]])
@@ -280,7 +308,7 @@ def test_download_pause_request_is_not_lost_in_heartbeat(setup, monkeypatch):
         collection.control_collection(settings, download["id"], "pause")
         heartbeat()
         return 0, "", ""
-    monkeypatch.setattr("oa_knowledge.web.worker._run_piped", simulated_child)
+    monkeypatch.setattr("oa_knowledge.web.done_manifest_jobs._run_piped", simulated_child)
     collection.run_download(worker, download["id"])
     assert job(worker.engine, download["id"]).status == "paused"
     assert job(worker.engine, download["id"]).progress_current == 0
@@ -302,7 +330,7 @@ def test_download_watchdog_defers_only_stalled_item_and_continues(setup, monkeyp
             session.commit()
         assert heartbeat() is False
         return -1, "", ""
-    monkeypatch.setattr("oa_knowledge.web.worker._run_piped", stalled_child)
+    monkeypatch.setattr("oa_knowledge.web.done_manifest_jobs._run_piped", stalled_child)
     collection.run_download(worker, download)
     state = job(worker.engine, download)
     assert state.status == "queued"

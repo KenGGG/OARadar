@@ -94,6 +94,37 @@ def test_known_boundary_stops_at_stable_boundary() -> None:
     assert result.pages_scanned == 2
 
 
+def test_incremental_overlap_deduplicates_without_certifying_unstable_source():
+    pages = [
+        _FakePage([_FakeDoneItem("new"), _FakeDoneItem("old")], False, 3),
+        _FakePage([_FakeDoneItem("new"), _FakeDoneItem("late")], False, 3),
+        _FakePage([_FakeDoneItem("old-2")], True, 3),
+    ]
+    result = scan_done_known_boundary(
+        lambda n: pages[n - 1], is_known_unchanged=lambda item: item.oa_item_key.startswith("old"),
+        known_boundary_count=1, overlap_pages=1,
+    )
+    assert [item.oa_item_key for item in result.new_items] == ["new", "late"]
+    assert result.pages_scanned == 3
+    assert result.requires_full_sync and not result.reached_boundary
+
+
+def test_incremental_overlap_checks_counts_and_sort_order():
+    pages = [_FakePage([_FakeDoneItem(str(i))], i == 3, 3) for i in range(1, 4)]
+
+    def scan():
+        return scan_done_known_boundary(lambda n: pages[n - 1], is_known_unchanged=lambda _: True,
+                                        known_boundary_count=1, overlap_pages=1)
+
+    assert scan().pages_scanned == 2
+    pages[1].source_total_pages = 4
+    assert scan().requires_full_sync
+    pages[1].source_total_pages = 3
+    pages[0].items[0].completed_at = datetime(2026, 1, 1)
+    pages[1].items[0].completed_at = datetime(2026, 1, 2)
+    assert scan().requires_full_sync
+
+
 def test_known_boundary_stops_at_last_page() -> None:
     pages = [
         _FakePage([_FakeDoneItem("new-0")], is_last_page=False, source_total_pages=2),

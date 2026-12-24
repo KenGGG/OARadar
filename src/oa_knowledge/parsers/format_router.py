@@ -93,7 +93,7 @@ def _zip_office_type(path: Path) -> ActualFileType | None:
         return None
     if "[Content_Types].xml" not in names:
         return 'ofd' if 'OFD.xml' in names else None
-    if any(name.startswith("word/") for name in names):
+    if "word/document.xml" in names:
         return "docx"
     if any(name.startswith("xl/") for name in names):
         return "xlsx"
@@ -142,6 +142,15 @@ def detect_format(path: Path) -> FormatDecision:
     actual = _suffix_type(normalized_name)
     source_kind: Literal["normalized_filename", "unknown"] = "normalized_filename" if actual != "unknown" else "unknown"
     return FormatDecision(actual, source_kind, filename_normalized, _status(actual))
+
+
+def validate_docx_container(path: Path, decision: FormatDecision) -> None:
+    if decision.actual_file_type == "docx" and decision.detection_source != "office_container":
+        try:
+            with zipfile.ZipFile(path) as archive:
+                archive.getinfo("word/document.xml")
+        except (zipfile.BadZipFile, KeyError) as exc:
+            raise RuntimeError("corrupted_file") from exc
 
 
 def parser_attempts(decision: FormatDecision, *, mineru_enabled: bool) -> tuple[str, ...]:

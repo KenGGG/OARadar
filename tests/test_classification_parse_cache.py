@@ -64,7 +64,7 @@ def _seed_file(
         item = OAItem(oa_item_key=key, source_channel="done", title="Synthetic item")
         session.add(item)
         session.flush()
-    relpath = f"originals/{key}/{filename}"
+    relpath = f"originals/{key.replace(':', '-')}/{filename}"
     source = settings.data_root / relpath
     source.parent.mkdir(parents=True, exist_ok=True)
     source.write_bytes(payload)

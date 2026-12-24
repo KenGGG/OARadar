@@ -1,4 +1,5 @@
-import shutil
+import os
+from synthetic_browser import CHROME_EXECUTABLE, launch_chromium
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from urllib.parse import parse_qs, urlsplit
@@ -10,14 +11,14 @@ from oa_knowledge.collector.detail import CollaborationDetailAdapter
 
 
 pytestmark = pytest.mark.skipif(
-    shutil.which("google-chrome") is None,
+    not CHROME_EXECUTABLE and os.environ.get("OARADAR_BROWSER_TESTS") != "1",
     reason="requires a local google-chrome binary",
 )
 
 
 def _browser_page():
     playwright = sync_playwright().start()
-    browser = playwright.chromium.launch(executable_path="/usr/bin/google-chrome", headless=True)
+    browser = launch_chromium(playwright)
     context = browser.new_context(accept_downloads=True)
     return playwright, browser, context.new_page()
 
@@ -29,7 +30,7 @@ def test_blank_direct_collaboration_detail_is_rejected_for_list_fallback() -> No
 
     try:
         with pytest.raises(LookupError, match="blank|inventory"):
-            adapter.capture_direct("https://oa.synthetic", "workitem-synthetic")
+            adapter.capture_direct("https://oa.synthetic.invalid", "workitem-synthetic")
     finally:
         browser.close()
         playwright.stop()
@@ -155,7 +156,7 @@ def test_meeting_page_hidden_empty_attachment_inventory_is_confirmed() -> None:
     page.context.route("**/seeyon/meeting.do**", lambda route: route.fulfill(
         content_type="text/html", body=document,
     ))
-    page.goto("https://oa.synthetic/seeyon/meeting.do?method=view&meetingId=synthetic")
+    page.goto("https://oa.synthetic.invalid/seeyon/meeting.do?method=view&meetingId=synthetic")
     adapter = CollaborationDetailAdapter(page, inventory_only=True)
 
     try:

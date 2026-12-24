@@ -13,35 +13,34 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from playwright.sync_api import sync_playwright, expect
+from synthetic_browser import launch_chromium
 
 from oa_knowledge.config import Settings, load_settings
 from oa_knowledge.web.console_views import settings_view
 
 pytestmark = pytest.mark.skipif(os.environ.get("OARADAR_BROWSER_TESTS") != "1", reason="Opt in to synthetic Chrome UI tests with OARADAR_BROWSER_TESTS=1")
 
-# conftest isolates USERPROFILE for application storage. Windows Chromium uses
-# the real profile root to initialize PathService even with its own temporary
-# user-data-dir; a fabricated USERPROFILE makes it reject remote debugging.
-_BROWSER_USERPROFILE = os.environ.get('USERPROFILE')
-
-
 @pytest.fixture
-def live_console(tmp_path):
+def live_console(tmp_path, request):
     """Serve the built console and actual API against an isolated SQLite archive."""
     import uvicorn
     from sqlalchemy.orm import Session
 
     from oa_knowledge.db.engine import create_db_engine
-    from oa_knowledge.db.models import Base
+    from oa_knowledge.db.migrate import upgrade_database
+    from oa_knowledge.web.knowledge_search import rebuild_search_index
     from oa_knowledge.web.app import create_web_app
     from test_workflow_console import seed_done
+    from test_classification_private_config import _write_private_config
 
     settings = Settings.model_validate({"app": {"data_root": str(tmp_path / "data")}})
+    settings.classification_private_dir = _write_private_config(tmp_path / "classification")
     engine = create_db_engine(settings.database_path)
     try:
-        Base.metadata.create_all(engine)
+        upgrade_database(settings.database_path)
         with Session(engine) as session:
-            item, manifest, _, export = seed_done(session)
+            item_id = getattr(request, "param", None)
+            item, manifest, source, export = seed_done(session, item_id=item_id, export_id=item_id + 2 if item_id else None)
             export.status = "success"
             item_id, manifest_id = item.id, manifest.id
             document = settings.workspace_root / export.markdown_relpath
@@ -51,7 +50,11 @@ def live_console(tmp_path):
                 "# Synthetic integration preview\n\nIntegration body marker",
                 encoding="utf-8",
             )
+            from oa_knowledge.archive.integrity import sha256_file
+            source.sha256 = export.source_sha256
+            export.markdown_sha256 = sha256_file(document)
             session.commit()
+        assert rebuild_search_index(settings, engine) == {"indexed": 1, "unavailable": 0}
     finally:
         engine.dispose()
 
@@ -79,14 +82,6 @@ def live_console(tmp_path):
         finally:
             server.should_exit = True
             thread.join(timeout=5)
-
-
-def launch_chromium(playwright):
-    executable = os.environ.get("OARADAR_TEST_CHROME")
-    browser_env = dict(os.environ)
-    if os.name == "nt" and _BROWSER_USERPROFILE:
-        browser_env["USERPROFILE"] = _BROWSER_USERPROFILE
-    return playwright.chromium.launch(headless=True, executable_path=executable, env=browser_env)
 
 
 @pytest.fixture
@@ -118,7 +113,7 @@ def ui(config_file):
             if method == "POST": status, data = 405, {"detail": "PATCH required"}
             elif method == "PATCH": data = {**form, "restart_required": True}
             else: data = form
-        elif path == "/api/service-health": data = {"services": [], "classification": None}
+        elif path == "/api/service-health": data = state.get("health", {"services": [], "classification": None})
         elif path == "/api/schedule/status": data = {"recent_runs": []}
         elif path == "/api/done-collection": data = {"inventory": state.get('inventory'), "download": None, "login": None, "review": None, "inventory_complete": True, "connection_configured": True, "suggestions": []}
         elif path == "/api/done-collection/start":
@@ -134,6 +129,7 @@ def ui(config_file):
         elif path == "/api/policies": data = []
         elif path == "/api/simple-status":
             data = {"generated_at": None, "overall_status": "attention", "archive": summary, "markdown": summary,
+                    "integrity_check": state.get("integrity_check"),
                     "done": {}, "pending": {"status": "not_run", "headline": "等待首次扫描", "oa_pending_count": 1, "feishu_sent": 0, "feishu_failed": 0, "feishu_unknown": 1, "model_failed": 0, "model_fallback": 0},
                     "oa_activity": {"status": "unknown", "label": "合成测试", "detail": "未连接 OA", "heartbeat_at": None},
                     "attention": [{"label": "归档异常", "severity": "error", "jump": "done", "filter": "attention"}, {"label": "来源待复核", "severity": "warning", "jump": "markdown", "filter": "needs_review"}], "local_delivery": state.get('local_delivery', {"available": False})}
@@ -150,6 +146,8 @@ def ui(config_file):
             status, data = 409, {"detail": "需要人工核对"}
         elif path == "/api/markdown-outputs/documents/17/content":
             data = {"text": "# Synthetic heading\n\nSynthetic paragraph\n\n- First\n- Second\n\n| Name | Value |\n| --- | --- |\n| Safe | 1 |\n\n<img src=x>", "truncated": False}
+            if state.get("empty_preview"):
+                data["text"] = " \n"
             if state.get("preview_error"):
                 status, data = 503, {"detail": "合成预览暂不可读"}
         elif path == "/api/markdown-outputs/items/2/classification":
@@ -203,6 +201,61 @@ def test_task_monitor_shows_live_queue_and_distinguishes_suspected_stall(ui,susp
     else:expect(card).not_to_contain_text('当前队列已处理完')
 
 
+def test_monitor_distinguishes_history_delivery_and_disk_evidence(ui):
+    page, url, _, state = ui
+    state["local_delivery"] = {
+        "available": True, "live": True, "source": "pipeline", "worker_state": "running",
+        "status": "finished", "failed": 3, "historical_failed": 6, "failed_complete": 2,
+        "failed_incomplete": 1, "failed_excluded": 0, "failed_unverified": 0,
+    }
+    state["integrity_check"] = {
+        "checked": 12, "missing": 1, "mismatch": 0, "unindexed": 2, "checked_at": "2026-10-31T14:00:00+00:00",
+        "missing_assets": 1, "source_mismatch": 2, "unreadable": 3,
+    }
+    page.goto(url + "#view=tasks")
+    card = page.locator("article.batch-progress")
+    for text in ("当前队列空闲", "交付进程 · 运行中", "台账未交付 1 项", "台账已交付 2 项", "历史失败记录 6 条"):
+        expect(card).to_contain_text(text)
+    expect(page.get_by_text("核验 12 份", exact=False)).to_contain_text("缺失 1 份")
+    expect(page.get_by_text("图片等资源缺失 1 份", exact=False)).to_contain_text("无法读取 3 份")
+
+
+def test_health_identifies_waits_versions_and_retries(ui):
+    page, url, _, state = ui
+    state["health"] = {
+        "server_code": {"loaded_code_sha256": "a" * 64}, "disk_code_sha256": "b" * 64, "schema_revision": "v2",
+        "classification": {"revision": "v1", "last_batch": {}, "totals": {}, "retry_pending": 3, "review_required": 2},
+        "services": [{"name": "每日已办同步", "owner": "daily_done", "state": "running", "status": "waiting",
+                      "phase": "inventory", "run_date": "2026-10-31", "wait_reason": "writer_busy", "schema_revision": "v1"}],
+    }
+    page.goto(url + "#view=settings")
+    page.get_by_text("后台服务与分类优化", exact=True).click()
+    for text in ("与磁盘版本不一致", "与当前版本不一致", "待重试 3 项", "需人工复核 2 项", "等待数据库写入"):
+        expect(page.get_by_text(text, exact=False).first).to_be_visible()
+
+
+def test_restore_archive_settings_locks_editor_until_response(ui):
+    page, url, _, _ = ui
+    endpoint = "**/api/archive-classification/settings"
+    spec = {"version": "synthetic", "classification": {"self_workflow_title_patterns": ["initial"]},
+            "mappings": {"self_organization": {"id": "self", "name": "synthetic"},
+                         "external_organizations": [], "group_organizations": [], "publication_series": []}}
+    payload = {"spec": spec, "history": [], "plan_id": 1}
+    page.route(endpoint, lambda route: route.fulfill(json=payload))
+    page.goto(url + "#view=settings")
+    page.get_by_text("本公司业务流程标题规则", exact=True).click()
+    editor = page.get_by_label("本公司业务流程标题规则", exact=True)
+    editor.fill("draft")
+    pending = []
+    page.route(endpoint, lambda route: pending.append(route))
+    page.get_by_role("button", name="恢复当前分类设置").click()
+    expect(editor).to_be_disabled()
+    expect(editor).to_have_value("draft")
+    pending.pop().fulfill(json=payload)
+    expect(editor).to_be_enabled()
+    expect(editor).to_have_value("initial")
+
+
 def test_settings_save_uses_patch_and_warns_about_restart(ui):
     page, url, requests, _ = ui
     page.goto(url + "#view=settings")
@@ -227,6 +280,34 @@ def test_slow_initial_response_shows_loading_instead_of_empty_data(ui, view):
     assert waiting
     waiting.pop().fallback()
     expect(page.locator(".core-flow" if view == "overview" else ".done-page")).to_be_visible()
+
+
+def test_search_retry_merges_overlapping_ranked_pages(ui):
+    page, url, _, _ = ui
+    cursors = []
+    def item(identifier, filename):
+        return {"id": identifier, "item_id": 1, "title": "合成事项", "filename": filename,
+                "category": None, "tags": [], "snippet": ""}
+    def respond(route):
+        cursors.append(route.request.post_data_json["before"])
+        if len(cursors) == 2:
+            route.fulfill(status=503, json={"detail": "合成错误"})
+            return
+        first = len(cursors) == 1
+        route.fulfill(json={"items": [item(1, "first.txt")] if first else [item("1", "updated.txt"), item(2, "second.txt")],
+                            "next_cursor": "r0:1" if first else None, "scanned": 3, "unavailable": 1})
+    page.route("**/api/markdown-search", respond)
+    page.goto(url + "#view=search")
+    page.get_by_label("关键词", exact=True).fill("合成")
+    page.get_by_role("button", name="检索", exact=True).click()
+    page.get_by_role("button", name="继续检索").click()
+    page.get_by_role("button", name="重试检索").click()
+    results = page.get_by_role("list", name="检索结果")
+    expect(results.get_by_role("listitem")).to_have_count(2)
+    expect(results).to_contain_text("updated.txt")
+    expect(results).to_contain_text("second.txt")
+    expect(page.locator(".knowledge-status")).to_contain_text("2 / 3 份附件，已显示 2 条")
+    assert cursors == [None, "r0:1", "r0:1"]
 
 
 def test_markdown_paginates_resets_search_and_restores_url(ui):
@@ -320,10 +401,38 @@ def test_markdown_preview_renders_document_safely_and_can_show_source(ui):
     expect(dialog.locator("pre.markdown-preview")).to_contain_text("# Synthetic heading")
 
 
+def test_task_history_ignores_late_refresh(live_console):
+    page, url, *_ = live_console
+    page.add_init_script("""(() => {
+        const fetchOriginal = window.fetch.bind(window);
+        window.historyReads = [];
+        window.fetch = (input, init) => {
+            if (!String(input).includes('/api/schedule/status?limit=50')) return fetchOriginal(input, init);
+            return new Promise(resolve => window.historyReads.push(stage => resolve(
+                new Response(JSON.stringify({recent_runs: [{run_key: stage, stage, status: 'completed'}]}),
+                             {headers: {'Content-Type': 'application/json'}})
+            )));
+        };
+    })()""")
+    page.goto(url + "#view=tasks")
+    button = page.get_by_role("button", name="刷新记录")
+    button.click()
+    button.click()
+    assert page.evaluate("window.historyReads.length") >= 3
+    page.evaluate("window.historyReads.at(-1)('scheduled_nightly')")
+    row = page.get_by_role("row").filter(has_text="夜间同步")
+    expect(row).to_be_visible()
+    page.evaluate("window.historyReads.slice(0, -1).forEach(f => f('scheduled_hourly'))")
+    page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+    expect(row).to_be_visible()
+    expect(page.get_by_role("row").filter(has_text="定时扫描")).to_have_count(0)
+
+
+@pytest.mark.parametrize("live_console", [None, (1 << 53) + 1], indirect=True)
 def test_built_console_searches_real_archive_and_previews_local_markdown(live_console):
     page, url, item_id, manifest_id = live_console
     page.goto(url + "#view=search")
-    page.get_by_label("正文关键词").fill("Integration body marker")
+    page.get_by_label("关键词", exact=True).fill("Integration body marker")
     page.get_by_text("按来源或标签筛选", exact=True).click()
     page.get_by_label("搜索标签").fill("synthetic-tag")
     page.get_by_role("button", name="检索", exact=True).click()
@@ -347,6 +456,39 @@ def test_built_console_searches_real_archive_and_previews_local_markdown(live_co
     expect(page.get_by_role("button", name="查看事项")).to_be_focused()
 
 
+@pytest.mark.parametrize(("kind", "label", "value"), [
+    ("issuer_alias", "原件中的落款别名", "Synthetic Review Seal"),
+    ("document_prefix", "年份前的文号代字", "合成发"),
+])
+@pytest.mark.parametrize("live_console", [None, (1 << 53) + 1], indirect=True)
+def test_external_review_rule_persists_and_conflict_is_visible(live_console, tmp_path, kind, label, value):
+    import re
+    from oa_knowledge.classification.private_config import load_private_classification_config
+
+    page, url, item_id, _ = live_console
+    page.goto(f"{url}#view=markdown&item={item_id}")
+    dialog = page.get_by_role("dialog")
+    dialog.get_by_text("调整本条分类").click()
+    dialog.get_by_label("文件性质").select_option("external")
+    dialog.get_by_label("实际发文单位").fill("Synthetic Records Authority")
+    expect(dialog.get_by_label("应用范围")).to_have_value("")
+    dialog.get_by_label("应用范围").select_option(kind)
+    dialog.get_by_label(label).fill(value)
+    dialog.get_by_label("分类依据").fill("Verified synthetic signature")
+    dialog.get_by_role("button", name="保存分类").click()
+    expect(dialog.get_by_text("本条分类和本地规则均已保存。")).to_be_visible()
+    config = load_private_classification_config(tmp_path / "classification")
+    if kind == "issuer_alias":
+        assert config.config.issuer_aliases[value] == "Synthetic Records Authority"
+    else:
+        assert any(rule.canonical_issuer == "Synthetic Records Authority" and re.fullmatch(rule.pattern, value + "〔2026〕8号")
+                   for rule in config.config.document_number_issuers)
+    dialog.get_by_label("实际发文单位").fill("Second Synthetic Authority")
+    dialog.get_by_role("button", name="保存分类").click()
+    expect(dialog.get_by_text("本条分类已保存。规则保存失败", exact=False)).to_be_visible()
+    assert load_private_classification_config(tmp_path / "classification").config_sha256 == config.config_sha256
+
+
 def test_partial_delivery_explains_the_affected_attachment_in_the_drawer(ui):
     page, base, _, state = ui
     state["attachment_diagnostic"] = True
@@ -363,17 +505,21 @@ def test_detail_and_preview_recover_from_read_errors_and_restore_focus(ui):
     state.update(detail_error=True, preview_error=True)
     page.goto(url + "#view=markdown&item=2")
     dialog = page.get_by_role("dialog")
-    expect(dialog.get_by_role("alert")).to_contain_text("请求失败 (503)")
+    expect(dialog.get_by_role("alert")).to_contain_text("合成详情暂不可读")
     state["detail_error"] = False
     dialog.get_by_role("button", name="重试读取详情").click()
     preview = dialog.get_by_role("button", name="预览 正文")
     preview.click()
-    expect(dialog.get_by_role("alert")).to_contain_text("请求失败 (503)")
+    expect(dialog.get_by_role("alert")).to_contain_text("合成预览暂不可读")
     state["preview_error"] = False
     dialog.get_by_role("button", name="重试预览").click()
     expect(dialog.get_by_role("heading", name="Synthetic heading")).to_be_visible()
     dialog.get_by_role("button", name="收起预览").click()
     expect(preview).to_be_focused()
+
+    state["empty_preview"] = True
+    preview.click()
+    expect(dialog.get_by_role("status").filter(has_text="此 Markdown 文件没有正文。")).to_be_visible()
 
 def test_markdown_category_filter_is_sent_to_server(ui):
     page, url, requests, _ = ui
@@ -457,6 +603,18 @@ def test_detail_keyboard_closes_and_restores_item_focus(ui):
     item = page.get_by_role('button', name='Synthetic page 1', exact=False)
     item.focus()
     page.keyboard.press('Enter')
+    expect(page.get_by_role('dialog')).to_be_visible()
+    page.keyboard.press('Escape')
+    expect(page.get_by_role('dialog')).to_have_count(0)
+    expect(item).to_be_focused()
+
+
+def test_archive_detail_keyboard_restores_item_focus(live_console):
+    page, url, _, _ = live_console
+    page.goto(url + '#view=done')
+    item = page.get_by_role('button', name='查看原件详情', exact=False)
+    item.focus()
+    page.keyboard.press('Space')
     expect(page.get_by_role('dialog')).to_be_visible()
     page.keyboard.press('Escape')
     expect(page.get_by_role('dialog')).to_have_count(0)

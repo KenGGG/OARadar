@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,7 +19,7 @@ from oa_knowledge.ops.systemd_render import (
 
 
 def _ctx(tmp_path: Path):
-    uv = shutil.which("uv") or (Path.home() / ".local" / "bin" / "uv")
+    uv = shutil.which("uv") or sys.executable
     project = tmp_path / "OARadar"
     project.mkdir()
     config = tmp_path / "config.yaml"
@@ -29,7 +30,7 @@ def _ctx(tmp_path: Path):
 
 def test_workers_can_find_bundled_libreoffice(tmp_path: Path) -> None:
     rendered = render_units(_ctx(tmp_path))
-    expected = "/data/oaradar/tools/libreoffice/bin"
+    expected = str(Path("/data/oaradar/tools/libreoffice/bin").resolve())
     for name in ("oaradar-worker.service", "oaradar-markdown-worker.service"):
         assert expected in rendered[name]
 
@@ -45,11 +46,21 @@ def test_render_replaces_all_placeholders_with_absolute_paths(tmp_path: Path) ->
         assert "%h/.local/bin/uv" not in content
 
 
+def test_render_preserves_percent_in_literal_project_path(tmp_path: Path) -> None:
+    ctx = _ctx(tmp_path)
+    ctx.project_root = tmp_path / "synthetic%h"
+    rendered = render_units(ctx)
+    assert "synthetic%%h" in rendered["oaradar-supervisor.service"]
+    assert "%t/oaradar-hourly.lock" in rendered["oaradar-hourly.service"]
+
+
 def test_render_uses_configured_timezone_and_schedule(tmp_path: Path) -> None:
     ctx = _ctx(tmp_path)
     rendered = render_units(ctx)
     hourly_timer = rendered["oaradar-hourly.timer"]
     nightly_timer = rendered["oaradar-nightly.timer"]
+    assert "daily-done --watch --managed-workers --config" in rendered["oaradar-daily-done.service"]
+    assert "oa_knowledge.local_delivery_worker" in rendered["oaradar-markdown-worker.service"]
     # Timezone is appended to the calendar spec (systemd's supported form;
     # the `TZ=` prefix is not parsed by all builds).
     assert "Asia/Shanghai" in hourly_timer

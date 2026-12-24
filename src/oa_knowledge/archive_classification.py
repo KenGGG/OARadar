@@ -13,14 +13,21 @@ from uuid import uuid4
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from oa_knowledge.db.engine import create_db_engine
+from oa_knowledge.db.engine import managed_engine
 from oa_knowledge.db.models import ArchiveClassificationPlan, ArchiveClassificationResult, TitleReviewEvidence
 from oa_knowledge.title_screening import safe_segment, title_hash
 
 CATEGORIES = {"SELF": "01_本公司资料", "GROUP": "02_集团及成员企业", "EXTERNAL": "03_外部机构来文",
               "PUBLICATION": "04_刊物与学习资料", "UNKNOWN": "05_待确认"}
 RULES = ["C01", "C02", "C03", "C04", "C99"]
-CLASSIFIER_REVISION = "five-category-source-211"
+CLASSIFIER_REVISION = "five-category-source-319"
+
+
+def library_metadata_hash(row, action: str) -> str:
+    fields = [row.title, str(row.initiated_at), str(row.completed_at), action,
+              getattr(row, 'sender', None), getattr(row, 'workitem_id_text', None),
+              getattr(row, 'processing_status', None)]
+    return title_hash(json.dumps(fields, ensure_ascii=False))
 
 
 def library_result_priority(value: dict) -> tuple[int, int]:
@@ -95,8 +102,11 @@ def validate_group_assignments(assignments, group_ids):
 
 
 class ArchiveRules:
-    def __init__(self, spec: dict):
+    def __init__(self, spec: dict, *, regional_config=None):
+        from oa_knowledge.classification.regional import RegionalProfile
+
         validate_spec(spec)
+        self.regional = RegionalProfile.from_mapping({**spec.get('regional_profile', {}), **(regional_config or {})})
         self.spec = spec
         self.records = [("SELF", spec["mappings"]["self_organization"])] + [
             ("GROUP", row) for row in spec["mappings"]["group_organizations"]] + [
@@ -347,12 +357,12 @@ class ArchiveContext:
         if self.settings is not None:
             from oa_knowledge.source_library import classify_library_item
             return classify_library_item(self.session, self.settings, row, action, plan=self.plan)
-        metadata = title_hash(json.dumps([row.title, str(row.initiated_at), str(row.completed_at), action], ensure_ascii=False))
+        metadata = library_metadata_hash(row, action)
         enriched = self.enriched.get((row.oa_item_key, metadata))
         if enriched:
             return json.loads(enriched.result_json)
         issuers = self.issuers.get((row.oa_item_key, title_hash(row.title)), [])
-        raw = json.dumps([CLASSIFIER_REVISION, row.title, str(row.initiated_at), str(row.completed_at), action, issuers], ensure_ascii=False)
+        raw = json.dumps([CLASSIFIER_REVISION, metadata, issuers], ensure_ascii=False)
         digest = hashlib.sha256(raw.encode()).hexdigest()
         existing = self.results.get((row.oa_item_key, digest))
         if existing is not None:
@@ -369,26 +379,22 @@ def active_context(session: Session, settings=None) -> ArchiveContext | None:
     return ArchiveContext(session, plan, settings) if plan else None
 
 
-def settings_state(settings) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
+def settings_state(settings, *, engine=None) -> dict:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             plan = session.scalar(select(ArchiveClassificationPlan).where(ArchiveClassificationPlan.active.is_(True)))
             return {"plan_id": plan.id if plan else None, "spec": json.loads(plan.spec_json) if plan else None,
                     "history": [{"id": row.id, "version": row.version, "active": row.active} for row in session.scalars(
                         select(ArchiveClassificationPlan).order_by(ArchiveClassificationPlan.id.desc()).limit(20))]}
-    finally:
-        engine.dispose()
 
 
-def apply_spec(settings, spec: dict, *, base_plan_id: int | None = None, save: bool = False) -> dict:
+def apply_spec(settings, spec: dict, *, base_plan_id: int | None = None, save: bool = False, engine=None) -> dict:
     from oa_knowledge.title_screening import active_context as screening_context, assert_idle
     from oa_knowledge.db.models import OAManifestItem
     validate_spec(spec)
     rules = ArchiveRules(spec)
-    engine = create_db_engine(settings.database_path)
-    try:
-        with Session(engine) as session:
+    with managed_engine(settings, engine) as connection_pool:
+        with Session(connection_pool) as session:
             if save:
                 session.execute(text("BEGIN IMMEDIATE")); assert_idle(session)
             old = session.scalar(select(ArchiveClassificationPlan).where(ArchiveClassificationPlan.active.is_(True)))
@@ -430,19 +436,16 @@ def apply_spec(settings, spec: dict, *, base_plan_id: int | None = None, save: b
                     classification.decision(row, screening.decision(row)["action"])
                 session.commit(); response.update(plan_id=plan.id, version=plan.version)
             return response
-    finally:
-        engine.dispose()
 
 
 def import_spec(settings, path: Path) -> dict:
     return apply_spec(settings, json.loads(path.read_text(encoding="utf-8-sig")), save=True)
 
 
-def activate(settings, plan_id: int) -> dict:
+def activate(settings, plan_id: int, *, engine=None) -> dict:
     from oa_knowledge.title_screening import assert_idle
-    engine = create_db_engine(settings.database_path)
-    try:
-        with Session(engine) as session:
+    with managed_engine(settings, engine) as connection_pool:
+        with Session(connection_pool) as session:
             session.execute(text("BEGIN IMMEDIATE")); assert_idle(session)
             if session.get(ArchiveClassificationPlan, plan_id) is None:
                 raise ValueError("分类版本不存在")
@@ -450,5 +453,3 @@ def activate(settings, plan_id: int) -> dict:
                 plan.active = plan.id == plan_id
             session.commit()
             return {"plan_id": plan_id}
-    finally:
-        engine.dispose()

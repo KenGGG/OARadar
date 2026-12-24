@@ -100,7 +100,7 @@ def test_no_attachment_item_publishes_stable_index_without_moving_archive_path(t
     settings = Settings(app={"data_root": tmp_path / "data"})
     upgrade_database(settings.database_path)
     engine = create_db_engine(settings.database_path)
-    with Session(engine) as session:
+    with Session(engine, expire_on_commit=False) as session:
         item = _item(session, title="内部工作会议", sender="本公司综合部")
         item.archive_relpath = "originals/done/synthetic/item"
         classify_done_item(session, item.oa_item_key)
@@ -109,6 +109,7 @@ def test_no_attachment_item_publishes_stable_index_without_moving_archive_path(t
         first_mtime = first.stat().st_mtime_ns
         second = publish_item_index(session, settings, item.oa_item_key)
         exports = session.query(MarkdownExport).all()
+        session.commit()
 
     assert first == second
     assert second.stat().st_mtime_ns == first_mtime
@@ -254,6 +255,7 @@ def test_external_index_records_document_number_and_issuer_evidence(tmp_path) ->
         ))
         session.flush()
         destination = publish_item_index(session, settings, item.oa_item_key)
+        session.commit()
     content = destination.read_text(encoding='utf-8')
     assert 'document_number: "合成发〔2026〕7号"' in content
     assert 'canonical_issuer: "合成机关"' in content

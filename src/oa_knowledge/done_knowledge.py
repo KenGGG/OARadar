@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 from oa_knowledge.archive import atomic_write_bytes
 from oa_knowledge.config import Settings
-from oa_knowledge.db.models import ArchivedFile, ContentObject, ItemSnapshot, LogicalItem, OAItem, ParseArtifact, SummaryJob, SummaryVersion
+from oa_knowledge.db.models import ArchivedFile, ContentObject, LogicalItem, OAItem, ParseArtifact, SummaryJob, SummaryVersion
 from oa_knowledge.enrich.extractor import validate_json_response
 from oa_knowledge.enrich.provider import make_llm_client
 from oa_knowledge.lifecycle import record_snapshot

@@ -93,7 +93,6 @@ def normalize_pending_content(content: str | None) -> PendingSummary:
             if fallback:
                 return PendingSummary(summary=fallback.strip()[:2000], confidence=0.25)
             raise PendingSummaryError("OLLAMA_SCHEMA_INVALID") from exc
-    text = (content or "").strip()
     raise PendingSummaryError("OLLAMA_SCHEMA_INVALID")
 
 

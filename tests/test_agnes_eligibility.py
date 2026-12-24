@@ -8,13 +8,13 @@ from oa_knowledge.config import Settings
 def test_allows_a_forwarded_public_government_document_with_formal_number() -> None:
     result = determine_agnes_eligibility(
         AgnesEligibilityInput(
-            title="【文件传阅】示例市工业和信息化局关于开展服务企业工作的通知",
+            title="【文件传阅】澄川市工业和信息化局关于开展服务企业工作的通知",
             content_origin="external",
             flow_type="external_inbound",
             document_number="澄工信函〔2025〕18号",
-            canonical_issuer="示例市工业和信息化局",
+            canonical_issuer="澄川市工业和信息化局",
             workflow="文件传阅",
-            attachment_names=("示例市工业和信息化局通知.pdf",),
+            attachment_names=("澄川市工业和信息化局通知.pdf",),
         )
     )
 
@@ -59,11 +59,11 @@ def test_keeps_project_and_finance_content_local_even_if_sender_looks_public() -
 def test_keeps_public_looking_metadata_local_when_body_contains_customer_data() -> None:
     result = determine_agnes_eligibility(
         AgnesEligibilityInput(
-            title="【文件传阅】示例市工业和信息化局关于服务企业工作的通知",
+            title="【文件传阅】澄川市工业和信息化局关于服务企业工作的通知",
             content_origin="external",
             flow_type="external_inbound",
             document_number="澄工信函〔2025〕18号",
-            canonical_issuer="示例市工业和信息化局",
+            canonical_issuer="澄川市工业和信息化局",
             workflow="文件传阅",
             attachment_names=("通知.pdf",),
             parsed_text="附件列示我司客户名称、银行账户及融资租赁项目明细。",

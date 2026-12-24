@@ -1,6 +1,7 @@
 from types import SimpleNamespace
 import os
 import pytest
+from synthetic_browser import CHROME_EXECUTABLE, launch_chromium
 
 from oa_knowledge.collector.review import visible_attachment_labels
 from oa_knowledge.source_library import _review_primary_file_ids
@@ -43,8 +44,8 @@ def test_unique_name_fallback_abstains_on_duplicate_or_conflicting_roles():
     assert not _review_primary_file_ids([file(1)], {'attachment_labels': labels})
 
 
-@pytest.mark.skipif(not os.environ.get('OARADAR_TEST_CHROME'), reason='Explicit local Chrome executable required for offline DOM test')
-def test_offline_dom_labels_do_not_click_or_fetch(tmp_path):
+@pytest.mark.skipif(not CHROME_EXECUTABLE and os.environ.get('OARADAR_BROWSER_TESTS') != '1', reason='Requires synthetic browser tests')
+def test_offline_dom_labels_do_not_click_or_fetch():
     from playwright.sync_api import sync_playwright
     html = '''<section><span fieldval='displayName:"正文"'></span><div id="attachmentDiv_main"><a _temp="/fileDownload.do?method=download" _id="9007199254740993" title="合成主文.pdf (24KB)">下载</a></div></section>
     <section><span fieldval='displayName:"附件"'></span><a _temp="/fileDownload.do?method=download" _id="synthetic-ref" title="合成参考.pdf">下载</a></section>
@@ -54,17 +55,11 @@ def test_offline_dom_labels_do_not_click_or_fetch(tmp_path):
     <div class="cap4-attach"><span class="cap4-attach__left">正文说明</span><div class="cap4-attach__att"><span class="cap4-attach__aright">不确定文件.pdf</span></div></div>
     <script>window.clicks=0;document.addEventListener('click',()=>{window.clicks++});</script>'''
     with sync_playwright() as playwright:
-        browser_env = os.environ.copy()
-        if os.name == 'nt' and os.environ.get('OARADAR_TEST_WINDOWS_PROFILE'):
-            # Keep the real Windows identity available to Chrome while its
-            # user data remains confined to this empty synthetic directory.
-            browser_env['USERPROFILE'] = os.environ['OARADAR_TEST_WINDOWS_PROFILE']
-        browser = playwright.chromium.launch_persistent_context(str(tmp_path / 'chrome'),
-            executable_path=os.environ['OARADAR_TEST_CHROME'], headless=True,
-            args=['--disable-background-networking'], env=browser_env, timeout=15_000)
+        browser = launch_chromium(playwright)
         try:
-            browser.set_default_timeout(5_000)
-            page = browser.pages[0] if browser.pages else browser.new_page(); requests=[]
+            page = browser.new_page()
+            page.set_default_timeout(5_000)
+            requests = []
             page.route('**/*', lambda route: route.abort())
             page.on('request', lambda request: requests.append(request.url))
             page.set_content(html)

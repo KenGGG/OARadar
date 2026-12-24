@@ -144,6 +144,7 @@ class DocumentNumberIssuersFile(StrictClassificationModel):
 
 
 class IssuerAliasesFile(StrictClassificationModel):
+    self_issuer: NonEmptyText | None = None
     aliases: dict[NonEmptyText, NonEmptyText] = Field(min_length=1)
 
     @field_validator("aliases", mode="before")
@@ -167,6 +168,7 @@ class TitleTemplatesFile(StrictClassificationModel):
 
 
 class PrivateClassificationConfig(StrictClassificationModel):
+    self_issuer: NonEmptyText | None = None
     initiators: dict[NonEmptyText, InitiatorProfile] = Field(min_length=1)
     document_number_issuers: list[DocumentNumberIssuerRule] = Field(min_length=1)
     issuer_aliases: dict[NonEmptyText, NonEmptyText] = Field(min_length=1)

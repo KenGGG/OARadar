@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import hashlib
+import logging
 import re
 from typing import Callable
 
@@ -154,17 +155,11 @@ class DoneAdapter:
         )
 
     def discover_page(self, page_number: int, page_delay_seconds: float = 0) -> "DoneDiscovery":
-        """Read a single Done-list page by navigating from page 1.
-
-        Used by the scheduled known-boundary scan (plan-0805-02 §2.3) which must
-        walk pages one at a time and stop early when a stable boundary of known,
-        unchanged items is reached.
-        """
-        frame = self.open_list()
+        """Read the requested list page without replaying earlier page transitions."""
+        frame = self.navigate_to_page(page_number, page_delay_seconds)
         total_count, total_pages = self._list_stats(frame)
-        for _ in range(max(0, page_number - 1)):
-            if not self._next_page(frame, page_delay_seconds):
-                break
+        if self._current_page(frame) != page_number:
+            raise RuntimeError("Done list returned an unexpected page")
         rows = self._discover_frame(frame, 10_000, page_number, 0)
         last_page = bool(total_pages and page_number >= total_pages)
         return DoneDiscovery(tuple(rows), 1, len(rows), len(rows), total_count, total_pages, is_last_page=last_page)
@@ -229,7 +224,7 @@ class DoneAdapter:
             if frame.locator(f"input[name='workitemId'][value='{workitem_id_text}']").count() == 1:
                 return workitem_id_text
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("fast page lookup fell back to full list scan", exc_info=True)
         # Titles can change after another round of handling. Search the live,
         # unfiltered list by identity, never substitute a same-title affair.
         if self.direct_list_url:

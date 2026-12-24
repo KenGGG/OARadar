@@ -25,7 +25,8 @@ def test_unsupported_original_stays_in_delivery_denominator(tmp_path):
         assert db.scalar(select(ParseJob).where(ParseJob.engine == 'format_gate')).status == 'unsupported'
         assert db.scalar(select(PipelineTask)) is None
     assert path.read_bytes() == b'synthetic video'
-    assert (settings.runtime_root / 'delivery-repair-20261031/before.db').exists()
+    repair_local_delivery(settings, engine)
+    assert len(list((settings.runtime_root / 'delivery-repairs').glob('*/before.db'))) == 2
     engine.dispose()
 
 

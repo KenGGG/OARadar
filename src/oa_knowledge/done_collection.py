@@ -7,13 +7,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, text
+from sqlalchemy import func, or_, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from oa_knowledge.collector import BrowserSession, DoneAdapter, LoginState
 from oa_knowledge.config import Settings, load_settings
 from oa_knowledge.constants import LEASE_TTL
-from oa_knowledge.db.engine import create_db_engine, begin_immediate
+from oa_knowledge.db.engine import managed_engine, begin_immediate, sqlite_busy
 from oa_knowledge.db.models import OAManifestItem, OAManifestSync, OperationJob
 from oa_knowledge.full_manifest import classify_manifest_rows, effective_exclusion_keywords, upsert_manifest_page
 from oa_knowledge.resources import ResourceCoordinator
@@ -30,6 +31,14 @@ SUGGESTIONS = (
 
 class CollectionAuthRequired(RuntimeError):
     pass
+
+
+class CollectionBusy(ValueError):
+    """A lease or a changed read snapshot can be retried without operator action."""
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__("已有 OA 任务正在运行，请先暂停或等待完成" if reason != "snapshot_changed"
+                         else "本地数据已变化，请稍后重试以重新核对清单")
 
 
 def _params(job: OperationJob) -> dict:
@@ -51,9 +60,8 @@ def _job_dict(job: OperationJob | None) -> dict | None:
             "heartbeat_at": job.heartbeat_at.isoformat() if job.heartbeat_at else None}
 
 
-def collection_status(settings: Settings) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
+def collection_status(settings: Settings, *, engine=None) -> dict:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             jobs = {kind: session.scalar(select(OperationJob).where(OperationJob.job_type == kind)
                                         .order_by(OperationJob.id.desc()).limit(1)) for kind in JOB_TYPES}
@@ -77,19 +85,22 @@ def collection_status(settings: Settings) -> dict:
                 "connection_configured": ".invalid" not in settings.browser.base_url,
                 "missing_fields": {"initiated_at": missing[0], "completed_at": missing[1], "sender": missing[2]},
                 "suggestions": suggestions}
-    finally:
-        engine.dispose()
 
 
-def start_collection(settings: Settings, kind: str) -> dict:
+def start_collection(settings: Settings, kind: str, *, engine=None) -> dict:
     if kind not in JOB_TYPES:
         raise ValueError("unsupported collection operation")
     if ".invalid" in settings.browser.base_url:
         raise ValueError("请在项目 .env 中填写 OA_BASE_URL")
-    engine = create_db_engine(settings.database_path)
-    try:
-        with Session(engine) as session:
-            begin_immediate(session)
+    with managed_engine(settings, engine) as engine:
+        with Session(engine, autoflush=kind != "done_download") as session:
+            if kind == "done_download":
+                # The slow pass reads every archive and evaluates title policies.
+                # Stage it in memory with no SQL writes. Use the same connection
+                # to rule out a stale plan before committing the handoff.
+                version = session.connection().exec_driver_sql("PRAGMA data_version").scalar()
+            else:
+                begin_immediate(session)
             # A queued audit yields between batches; it must not permanently
             # prevent daily sync/login from entering the browser lease queue.
             active_query = select(OperationJob).where(OperationJob.status.in_(("queued", "running")))
@@ -99,7 +110,7 @@ def start_collection(settings: Settings, kind: str) -> dict:
             if active:
                 if active.job_type == kind:
                     return _job_dict(active)
-                raise ValueError("已有 OA 任务正在运行，请先暂停或等待完成")
+                raise CollectionBusy("online_audit" if active.job_type == "online_audit" else "collection")
             previous = session.scalar(select(OperationJob).where(OperationJob.job_type == kind)
                                       .order_by(OperationJob.id.desc()).limit(1))
             if previous and previous.status in {"paused", "auth_required"}:
@@ -117,18 +128,30 @@ def start_collection(settings: Settings, kind: str) -> dict:
                 params = {"keys": [row.oa_item_key for row in session.scalars(select(OAManifestItem).order_by(OAManifestItem.list_ordinal))
                                     if context.decision(row)["action"] == "review"], "next_item": 0}
             if kind == "done_download":
-                inventory = session.scalar(select(OperationJob).where(OperationJob.job_type == "done_inventory")
-                                           .order_by(OperationJob.id.desc()).limit(1))
+                inventory = previous_inventory
                 if inventory is None or inventory.status != "completed":
                     raise ValueError("请先同步并核对完整已办清单")
                 keys = _params(inventory)["keys"]
                 rows = list(session.scalars(select(OAManifestItem).where(OAManifestItem.oa_item_key.in_(keys))))
+                if len(rows) != len(keys):
+                    raise ValueError("本地清单与已完成的列表不符，请重新同步清单")
                 for row in rows:
                     if row.processing_status == "auth_required":
                         row.processing_status = "pending_download"
-                classify_manifest_rows(session, rows, effective_exclusion_keywords(session), settings.data_root)
+                classify_manifest_rows(session, rows, effective_exclusion_keywords(session), settings.data_root,
+                                       prepare_download=True)
                 params = {"keys": [row.oa_item_key for row in rows if row.processing_status not in {"downloaded", "no_attachment", "skipped"}],
                           "source_keys": keys, "failed_count": 0}
+                try:
+                    # A rollback discards staged ORM changes. Never retry this
+                    # transaction on its own without recomputing the entire plan.
+                    begin_immediate(session, timeout=0)
+                except OperationalError as exc:
+                    if not sqlite_busy(exc):
+                        raise
+                    raise CollectionBusy("writer_busy") from exc
+                if session.connection().exec_driver_sql("PRAGMA data_version").scalar() != version:
+                    raise CollectionBusy("snapshot_changed")
             params["source_origin"] = settings.browser.base_url
             job = OperationJob(job_key=f"{kind}-{uuid4().hex[:12]}", job_type=kind, status="queued",
                                idempotency_key=uuid4().hex, parameters_json=json.dumps(params),
@@ -138,13 +161,10 @@ def start_collection(settings: Settings, kind: str) -> dict:
             reserve_desktop(settings, job)
             session.commit()
             return _job_dict(job)
-    finally:
-        engine.dispose()
 
 
-def control_collection(settings: Settings, job_id: int, action: str) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
+def control_collection(settings: Settings, job_id: int, action: str, *, engine=None) -> dict:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             begin_immediate(session)
             job = session.get(OperationJob, job_id)
@@ -166,7 +186,7 @@ def control_collection(settings: Settings, job_id: int, action: str) -> dict:
                     others = others.where(or_(OperationJob.job_type != 'online_audit', OperationJob.status != 'queued'))
                 other = session.scalar(others.limit(1))
                 if other:
-                    raise ValueError("已有 OA 任务正在运行")
+                    raise CollectionBusy("collection")
                 params["pause_requested"] = False
                 params.pop("timed_out_item", None)
                 params["deferred_keys"] = []
@@ -190,8 +210,6 @@ def control_collection(settings: Settings, job_id: int, action: str) -> dict:
                 reserve_desktop(settings, job)
             session.commit()
             return _job_dict(job)
-    finally:
-        engine.dispose()
 
 
 def pause_requested(engine, job_id: int) -> bool:
@@ -280,7 +298,7 @@ def run_inventory(worker, job_id: int) -> None:
                 if pause_requested(engine, job_id):
                     _finish_collection(engine, job_id, "paused")
                     return
-                frame, items = read_page(page_number, (page_number - 1) * len(first))
+                items = first if page_number == 1 else read_page(page_number, (page_number - 1) * len(first))[1]
                 if total and not items:
                     raise ValueError("OA 已办页面为空，清单同步未完成")
                 keys.update(item.oa_item_key for item in items)
@@ -341,7 +359,7 @@ def _finish_collection(engine, job_id: int, status: str, error: str | None = Non
 
 
 def run_download(worker, job_id: int) -> None:
-    from oa_knowledge.web.worker import _run_piped
+    from oa_knowledge.web.done_manifest_jobs import _run_piped
     import sys
     settings = _collection_settings(worker, job_id)
     with Session(worker.engine) as session:

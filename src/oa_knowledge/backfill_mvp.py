@@ -8,7 +8,6 @@ import json
 import os
 import re
 import shutil
-import signal
 import statistics
 import tempfile
 from collections import Counter
@@ -20,6 +19,7 @@ from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
 from oa_knowledge.archive.integrity import sha256_file
+from oa_knowledge.classification.semantic_package_loader import parse_with_semantic_timeout
 from oa_knowledge.classification.evidence import (
     ClassificationItem,
     Evidence,
@@ -381,6 +381,11 @@ class BackfillMVPService:
         manifest_sha, exclusion_sha = self._input_hashes()
         input_sha = self._run_input_sha(selected, manifest_sha, exclusion_sha)
         builds = self._settings.markdown_root / ".builds"
+        if os.name == "nt":
+            absolute = str(builds.resolve())
+            if not absolute.startswith("\\\\?\\"):
+                absolute = ("\\\\?\\UNC\\" + absolute[2:]) if absolute.startswith("\\\\") else "\\\\?\\" + absolute
+            builds = Path(absolute)
         builds.mkdir(parents=True, exist_ok=True)
         final = builds / request.run_id
         if final.exists():
@@ -977,18 +982,10 @@ class BackfillMVPService:
                         purpose="candidate_markdown",
                     )
                 try:
-                    if parser_name == "mineru":
-                        previous = signal.getsignal(signal.SIGALRM)
-                        signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(TimeoutError("mineru_candidate_timeout")))
-                        signal.setitimer(signal.ITIMER_REAL, 90)
-                    parsed = self._parse_cache.get_or_parse(request)
+                    parsed = parse_with_semantic_timeout(parser_name, lambda: self._parse_cache.get_or_parse(request))
                 except TimeoutError:
                     parsed = None
                     reasons = ("mineru_candidate_timeout",)
-                finally:
-                    if parser_name == "mineru":
-                        signal.setitimer(signal.ITIMER_REAL, 0)
-                        signal.signal(signal.SIGALRM, previous)
                 if parsed is None:
                     pass
                 elif parsed.status != "parsed" or not parsed.output_relpath:

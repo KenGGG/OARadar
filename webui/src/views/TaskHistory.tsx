@@ -1,7 +1,7 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { api } from "../lib/api"
 import { pollDelay } from "../lib/polling"
-import { Badge, time, type ScheduleData } from "../App"
+import { Badge, time, type ScheduleData } from "../components/shared"
 
 type Run = ScheduleData["recent_runs"][number]
 const STAGES: Record<string, string> = {
@@ -16,31 +16,45 @@ export function TaskHistory() {
   const [runs, setRuns] = useState<Run[] | null>(null)
   const [error, setError] = useState("")
   const [stage, setStage] = useState("")
-  const [refresh, setRefresh] = useState(0)
+  const refresh = useRef<(() => void) | null>(null)
   useEffect(() => {
     let live = true
-    let timer: number
+    let timer: number | undefined
     let failures = 0
+    let activeAbort: AbortController | null = null
     const read = async () => {
+      window.clearTimeout(timer)
       if (!document.hidden) {
+        activeAbort?.abort()
+        const abort = new AbortController()
+        activeAbort = abort
         try {
-          const result = await api<ScheduleData>("/api/schedule/status?limit=50")
-          if (!live) return
+          const result = await api<ScheduleData>("/api/schedule/status?limit=50", abort.signal)
+          if (!live || abort.signal.aborted) return
           if (!Array.isArray(result.recent_runs)) throw new Error("运行记录接口未返回有效数据")
           setRuns(result.recent_runs)
           setError("")
           failures = 0
         } catch (reason) {
-          if (!live) return
+          if (!live || abort.signal.aborted) return
           setError(reason instanceof Error ? reason.message : "读取运行记录失败")
           failures++
         }
       }
       if (live) timer = window.setTimeout(() => void read(), pollDelay(false, failures))
     }
+    refresh.current = () => {
+      failures = 0
+      void read()
+    }
     void read()
-    return () => { live = false; window.clearTimeout(timer) }
-  }, [refresh])
+    return () => {
+      live = false
+      refresh.current = null
+      activeAbort?.abort()
+      window.clearTimeout(timer)
+    }
+  }, [])
 
   const visible = runs?.filter(run => !stage || run.stage === stage)
   return <section aria-labelledby="task-history" className="simple-card">
@@ -51,10 +65,10 @@ export function TaskHistory() {
           <option value="">全部</option>
           {Object.entries(STAGES).map(([value, label]) => <option value={value} key={value}>{label}</option>)}
         </select></label>
-        <button onClick={() => setRefresh(value => value + 1)}>刷新记录</button>
+        <button type="button" onClick={() => refresh.current?.()}>刷新记录</button>
       </div>
       {error && <p role="alert" className="bad-text">{error}</p>}
-      {!runs && !error && <p role="status">正在读取运行记录…</p>}
+      {!runs && !error && <p><output>正在读取运行记录…</output></p>}
       {visible?.length === 0 && <p>没有符合条件的运行记录。</p>}
       {!!visible?.length && <div className="table-wrap"><table>
         <thead><tr><th scope="col">任务</th><th scope="col">状态</th><th scope="col">开始时间</th><th scope="col">结束时间</th></tr></thead>

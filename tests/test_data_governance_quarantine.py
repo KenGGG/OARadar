@@ -159,7 +159,8 @@ def test_quarantine_and_restore_move_file_without_overwrite(tmp_path: Path) -> N
         assert item.status == "quarantined"
         assert quarantine_path.read_bytes() == b"synthetic-report"
         manifest = settings.data_root / f"quarantine/{plan.run_id}/manifest.json"
-        assert manifest.stat().st_mode & 0o777 == 0o600
+        if os.name == 'posix':
+            assert manifest.stat().st_mode & 0o777 == 0o600
         assert "synthetic.json" not in manifest.read_text(encoding="utf-8")
 
     restored = restore_run(settings, engine, plan.run_id)

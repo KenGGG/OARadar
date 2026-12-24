@@ -1,6 +1,7 @@
 """Read-only OA browser jobs in the signed-in Windows desktop session."""
 from __future__ import annotations
 import json
+import logging
 import os
 import threading
 from datetime import datetime, timedelta, timezone
@@ -24,7 +25,7 @@ def open_batch_browser(factory, settings, headed=False):
         try:
             candidate.__exit__(*sys.exc_info())
         except Exception:
-            pass
+            logging.getLogger(__name__).debug("browser cleanup during open failure failed", exc_info=True)
         raise
     return candidate
 
@@ -96,8 +97,12 @@ def close_batch_browser(browser, settings, *args):
 def run_desktop_collection(settings, config_path):
     import oa_knowledge.done_collection as collection
     from oa_knowledge.collector.browser import BrowserSession
-    from oa_knowledge.done_collection import JOB_TYPES, run_inventory, run_download, run_login, run_review
+    from oa_knowledge.done_collection import JOB_TYPES, run_inventory, run_login, run_review
+    from oa_knowledge.code_revision import package_fingerprint
+    from oa_knowledge.db.readiness import expected_revision, require_ready
     engine = create_db_engine(settings.database_path)
+    require_ready(engine)
+    version = {"loaded_code_sha256": package_fingerprint(), "schema_revision": expected_revision()}
     owner = f'worker-{os.getpid()}'
     worker = SimpleNamespace(settings=settings, config_path=config_path, engine=engine, owner=owner)
     stop = threading.Event()
@@ -133,7 +138,7 @@ def run_desktop_collection(settings, config_path):
     def heartbeat():
         while not stop.is_set():
             try:
-                atomic_write_bytes(json.dumps({'pid': os.getpid(), 'heartbeat_at': datetime.now(timezone.utc).isoformat()}).encode(), settings.runtime_root, 'desktop-collection.json')
+                atomic_write_bytes(json.dumps({**version, 'pid': os.getpid(), 'heartbeat_at': datetime.now(timezone.utc).isoformat()}).encode(), settings.runtime_root, 'desktop-collection.json')
                 with Session(engine) as db:
                     db.execute(text('BEGIN IMMEDIATE'))
                     for job in db.scalars(select(OperationJob).where(OperationJob.lease_owner == owner, OperationJob.status.in_(('queued', 'running')))):
@@ -145,10 +150,10 @@ def run_desktop_collection(settings, config_path):
                             rows = list(db.scalars(select(OAManifestItem).where(OAManifestItem.oa_item_key.in_(params['keys']))))
                             job.progress_current = sum(r.processing_status in {'downloaded','no_attachment','skipped'} for r in rows)
                     db.commit()
-            except Exception:
+            except (OperationalError, OSError, KeyError, ValueError):
                 # Long archive commits can briefly occupy SQLite's writer.
                 # An advisory heartbeat must retry rather than kill its thread.
-                pass
+                logging.getLogger(__name__).debug("desktop heartbeat update skipped", exc_info=True)
             stop.wait(5)
 
     settings.runtime_root.mkdir(parents=True, exist_ok=True)

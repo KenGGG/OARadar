@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Install OARadar as a user-level systemd setup: two long-running workers and
-# hourly/nightly timers. All machine-specific paths (project root, uv binary,
+# Install the OARadar supervisor as a user-level systemd service.
+# All machine-specific paths (project root, uv binary,
 # config, env file) are detected at install time and substituted into the
 # templates under scripts/systemd/templates, so the committed units never
 # hard-code a single machine (plan-0805-02 §5).
@@ -34,12 +34,12 @@ fi
 
 PROJECT_ROOT="$(cd "$PROJECT_ROOT" && pwd)"
 CONFIG="$(realpath "$CONFIG")"
-REPO_ROOT="$PROJECT_ROOT"
+cd "$PROJECT_ROOT"
 
 echo "Detected configuration:"
 echo "  project root : $PROJECT_ROOT"
 echo "  config       : $CONFIG"
-echo "  timezone     : $TIMEZONE"
+echo "  legacy timer template timezone: $TIMEZONE"
 
 # uv binary (resolved, with fallback to the common user install location).
 if command -v uv >/dev/null 2>&1; then
@@ -78,7 +78,7 @@ else
 fi
 
 # data_root (informational, read from the config).
-DATA_ROOT="$(python3 - "$CONFIG" <<'PY'
+DATA_ROOT="$("$UV_BIN" run python - "$CONFIG" <<'PY'
 import sys, yaml
 try:
     cfg = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
@@ -89,7 +89,7 @@ PY
 )"
 echo "  data_root    : $DATA_ROOT"
 
-WEB_ENDPOINT="$(python3 - "$CONFIG" <<'PY'
+WEB_ENDPOINT="$("$UV_BIN" run python - "$CONFIG" <<'PY'
 import sys, yaml
 try:
     cfg = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
@@ -102,14 +102,6 @@ except Exception:
     print("http://127.0.0.1:8000")
 PY
 )"
-
-# Server timezone sanity check.
-if command -v timedatectl >/dev/null 2>&1; then
-  SERVER_TZ="$(timedatectl show --property=TimeZone --value 2>/dev/null || true)"
-  if [[ -n "$SERVER_TZ" && "$SERVER_TZ" != "$TIMEZONE" ]]; then
-    echo "NOTE: server timezone is '$SERVER_TZ'; timers are pinned to $TIMEZONE via OnCalendar=TZ=." >&2
-  fi
-fi
 
 # Current git commit (for deploy provenance / reproducibility).
 GIT_COMMIT="$(git -C "$PROJECT_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
@@ -132,11 +124,12 @@ echo "Verifying Python dependencies..."
 
 # Verify / upgrade the database.
 echo "Verifying database schema..."
-"$UV_BIN" run python - <<PY || { echo "Database verification failed" >&2; exit 1; }
+"$UV_BIN" run python - "$CONFIG" <<'PY' || { echo "Database verification failed" >&2; exit 1; }
 from oa_knowledge.config import load_settings
 from oa_knowledge.db.migrate import upgrade_database
 from pathlib import Path
-upgrade_database(load_settings(Path("$CONFIG")).database_path)
+import sys
+upgrade_database(load_settings(Path(sys.argv[1])).database_path)
 PY
 
 # Render and write the unit files.
@@ -158,36 +151,13 @@ rmdir "$SYSTEMD_DIR/oaradar-nightly.timer.d" 2>/dev/null || true
 
 systemctl --user daemon-reload
 
-systemctl --user enable --now \
-  oaradar-web.service \
-  oaradar-worker.service \
-  oaradar-markdown-worker.service \
-  oaradar-hourly.timer \
-  oaradar-nightly.timer
-
-echo "Enabled and started OARadar services/timers."
-
-# Post-install verification: every check must pass or the script fails (§5.3).
-echo "Verifying installed units..."
-verify_failed=0
-for unit in oaradar-web.service oaradar-worker.service oaradar-markdown-worker.service; do
-  if ! systemctl --user is-active --quiet "$unit"; then
-    echo "FAILED: $unit is not active" >&2
-    verify_failed=1
-  fi
-done
-for unit in oaradar-hourly.timer oaradar-nightly.timer; do
-  if ! systemctl --user is-enabled --quiet "$unit"; then
-    echo "FAILED: $unit is not enabled" >&2
-    verify_failed=1
-  fi
-done
-systemctl --user list-timers 'oaradar-*' || verify_failed=1
-
-if [[ "$verify_failed" -ne 0 ]]; then
-  echo "Post-install verification failed; see errors above." >&2
-  exit 1
-fi
-echo "All services active, timers enabled. Install complete."
+# The supervisor owns scheduling and child lifetimes after this migration.
+systemctl --user disable --now oaradar-hourly.timer oaradar-nightly.timer
+systemctl --user disable --now oaradar-web.service oaradar-worker.service \
+  oaradar-markdown-worker.service oaradar-daily-done.service
+systemctl --user enable oaradar-supervisor.service
+systemctl --user restart oaradar-supervisor.service
+systemctl --user is-active --quiet oaradar-supervisor.service
+systemctl --user is-enabled --quiet oaradar-supervisor.service
+echo "OARadar supervisor enabled and active."
 echo "Web console: $WEB_ENDPOINT"
-echo "Next run (hourly): $("$UV_BIN" run python -m oa_knowledge.ops.systemd_render --help >/dev/null 2>&1; systemctl --user list-timers --no-pager 'oaradar-hourly.timer' | awk 'NR==2{print $1" "$2" "$3}')"

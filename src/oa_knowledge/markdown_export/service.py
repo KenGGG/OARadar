@@ -18,7 +18,7 @@ from oa_knowledge.config import Settings
 from oa_knowledge.db.engine import create_db_engine
 from oa_knowledge.db.models import ArchivedFile, MarkdownExport, OAItem
 from oa_knowledge.markdown_export.paths import markdown_path_for_source
-from oa_knowledge.markdown_export.publisher import IMAGE_LINK, publish_markdown
+from oa_knowledge.markdown_export.publisher import IMAGE_LINK
 from oa_knowledge.markdown_export.render import (
     SCHEMA_VERSION,
     ExportMetadata,
@@ -100,10 +100,16 @@ def _file_context(session: Session, settings: Settings, source: Path) -> tuple[A
 
 
 def convert_archive(settings: Settings, *, item: str | None = None, force: bool = False, rebuild: bool = False) -> dict[str, object]:
+    from oa_knowledge.source_roles import MARKDOWN_SOURCE_ROLES
+    from oa_knowledge.title_screening import attachment_excluded
+    from oa_knowledge.web.workflow_views import retry_markdown_item
+
     settings.archive_root.mkdir(parents=True, exist_ok=True)
     settings.markdown_root.mkdir(parents=True, exist_ok=True)
     (settings.workspace_root / "wiki").mkdir(parents=True, exist_ok=True)
     summary = ConversionSummary()
+    registered_items: dict[int, int] = {}
+    queued_items = reused_items = held_files = 0
     sources = sorted(path for path in settings.archive_root.rglob("*") if path.is_file() and not any(part.startswith(".") for part in path.relative_to(settings.archive_root).parts))
     engine = create_db_engine(settings.database_path)
     try:
@@ -114,11 +120,33 @@ def convert_archive(settings: Settings, *, item: str | None = None, force: bool 
                 if item and (not oa_item or item not in {oa_item.oa_item_key, oa_item.workitem_id_text}):
                     continue
                 summary.total += 1
+                if attachment_excluded(session, oa_item):
+                    summary.skipped += 1
+                    continue
+                if file is not None:
+                    if (oa_item is None or oa_item.source_channel != "done"
+                            or file.file_role not in MARKDOWN_SOURCE_ROLES or file.download_status != "verified"):
+                        summary.skipped += 1
+                    else:
+                        registered_items[oa_item.id] = registered_items.get(oa_item.id, 0) + 1
+                    continue
                 _convert_one(session, settings, source, relative, file, oa_item, summary, force or rebuild or settings.conversion.force_rebuild)
                 session.commit()
+        for item_id, file_count in registered_items.items():
+            try:
+                result = retry_markdown_item(settings, item_id, engine=engine)
+            except (ValueError, LookupError):
+                held_files += file_count
+                continue
+            if result["enqueued"]:
+                queued_items += 1
+            else:
+                reused_items += 1
     finally:
         engine.dispose()
-    return {**summary.as_dict(), "markdown_dir": str(settings.markdown_root), "generated_at": datetime.now(UTC).isoformat()}
+    return {**summary.as_dict(), "queued_items": queued_items, "reused_items": reused_items,
+            "held_files": held_files, "markdown_dir": str(settings.markdown_root),
+            "generated_at": datetime.now(UTC).isoformat()}
 
 def convert_file_id(session: Session, settings: Settings, file_id: int, *, engine: str | None = None, force: bool = False) -> ConversionSummary:
     file = session.get(ArchivedFile, file_id)
@@ -126,23 +154,21 @@ def convert_file_id(session: Session, settings: Settings, file_id: int, *, engin
         raise FileNotFoundError("verified source unavailable")
     from oa_knowledge.title_screening import assert_attachment_eligible
     assert_attachment_eligible(session, session.get(OAItem, file.oa_item_id))
-    source = settings.data_root / file.local_relpath
-    if not source.exists():
-        candidate = settings.archive_root / file.local_relpath
-        source = candidate if candidate.exists() else source
-    if not source.is_file(): raise FileNotFoundError("verified source unavailable")
-    item = session.get(OAItem, file.oa_item_id)
-    summary=ConversionSummary(total=1)
-    _convert_one(session, settings, source, source.relative_to(settings.archive_root).as_posix(), file, item, summary, force, engine_override=engine)
-    return summary
+    from oa_knowledge.source_markdown.service import publish_active_artifact
+
+    publish_active_artifact(session, settings, file_id, required_engine=engine)
+    return ConversionSummary(total=1, success=1)
 
 
 def _convert_one(session: Session, settings: Settings, source: Path, relative: str, file: ArchivedFile | None, item: OAItem | None,
                  summary: ConversionSummary, force: bool, engine_override: str | None = None) -> None:
+    from oa_knowledge.source_markdown.publication import publish_in_transaction
+
     source_hash = sha256_file(source)
     destination = markdown_path_for_source(source, settings.archive_root, settings.markdown_root)
     markdown_relpath = destination.relative_to(settings.workspace_root).as_posix()
     prior = session.scalar(select(MarkdownExport).where(MarkdownExport.markdown_relpath == markdown_relpath))
+    old_sha256 = prior.markdown_sha256 if prior else None
     engine_hint, version_hint = (engine_override, "explicit") if engine_override else _engine_hint(source, settings)
     config_hash = _config_hash(settings, engine_hint)
     prior_values = {key: getattr(prior, key) for key in ("source_sha256", "parse_engine", "parse_engine_version", "parse_config_hash", "schema_version", "status")} if prior else None
@@ -163,6 +189,7 @@ def _convert_one(session: Session, settings: Settings, source: Path, relative: s
     record.parse_engine = engine_hint
     record.parse_engine_version = version_hint
     record.parse_config_hash = config_hash
+    publishing = False
     try:
         with tempfile.TemporaryDirectory(prefix="oaradar-parse-", dir=settings.data_root / "parse" if (settings.data_root / "parse").exists() else None) as temp:
             assets: Path | None = None
@@ -179,6 +206,8 @@ def _convert_one(session: Session, settings: Settings, source: Path, relative: s
                         result = parse_file(source, settings, engine=selected_engine, output_dir=Path(temp))
                         break
                     except Exception as exc:  # noqa: BLE001 - deliberate bounded fallback
+                        if terminal_source_error(exc):
+                            raise
                         last_error = exc
                 if result is None:
                     raise last_error or RuntimeError("parse_failed")
@@ -201,13 +230,19 @@ def _convert_one(session: Session, settings: Settings, source: Path, relative: s
                 parse_status=status, parse_engine=parsed_engine, parse_engine_version=parsed_version,
                 parse_config_hash=parsed_config_hash, quality_score=quality, last_error_code=error_code)
             content = render_markdown(metadata, body)
-            publish_markdown(destination, content, source_hash, assets)
+            record.status = status
+            publishing = True
+            publish_in_transaction(session, settings, record, content, assets,
+                                   old_relpath=markdown_relpath if prior else None, old_sha256=old_sha256)
         record.parse_engine, record.parse_engine_version, record.parse_config_hash = parsed_engine, parsed_version, config_hash
         record.status, record.quality_score, record.last_error_code, record.last_error = status, quality, error_code, None
-        record.markdown_sha256 = hashlib.sha256(content.encode()).hexdigest()
-        record.generated_at = datetime.now(UTC)
         setattr(summary, status, getattr(summary, status) + 1)
     except Exception as exc:  # noqa: BLE001 - export records the conversion exception
+        if publishing:
+            # Keep the committed ledger and original bytes on publication failure.
+            session.rollback()
+            summary.failed += 1
+            return
         terminal_code = terminal_source_error(exc)
         record.status = "unsupported" if terminal_code else "failed"
         record.last_error_code, record.last_error = terminal_code or type(exc).__name__.upper(), str(exc)[:2000]
@@ -215,10 +250,11 @@ def _convert_one(session: Session, settings: Settings, source: Path, relative: s
         else: summary.failed += 1
         if not destination.exists() and settings.markdown_export.generate_failure_stub:
             metadata = ExportMetadata(source_relpath=relative, source_filename=source.name, source_sha256=source_hash,
-                source_size_bytes=source.stat().st_size, source_file_id=file.id if file else None, parse_status="failed",
+                source_size_bytes=source.stat().st_size, source_file_id=file.id if file else None, parse_status=record.status,
                 parse_engine=engine_hint, parse_engine_version=version_hint, parse_config_hash=config_hash,
                 last_error_code=record.last_error_code)
-            publish_markdown(destination, render_markdown(metadata, "该文件转换失败，请检查状态后重试。"), source_hash)
+            message = "源文件损坏或已加密，无法转换。" if terminal_code else "该文件转换失败，请检查状态后重试。"
+            publish_in_transaction(session, settings, record, render_markdown(metadata, message))
 
 
 def markdown_status(settings: Settings) -> dict[str, object]:

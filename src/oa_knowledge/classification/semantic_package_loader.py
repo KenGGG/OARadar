@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import signal
+import threading
 from collections.abc import Callable
 
 from sqlalchemy import select
@@ -45,16 +46,12 @@ class DatabaseSemanticPackageLoader:
             file = session.get(ArchivedFile, file_id)
             if file is None or file.download_status != "verified" or not file.sha256:
                 return None
-            artifact = self._artifact(session, file)
+            from oa_knowledge.source_markdown.service import _active_artifact
+            artifact = _active_artifact(session, file)
             if artifact is not None and artifact.source_sha256 == file.sha256:
-                try:
-                    product = resolve_cache_path(self._settings, artifact.output_relpath)
-                    if artifact.product_sha256 and sha256_file(product) == artifact.product_sha256:
-                        cached = self._read_artifact(artifact)
-                        if cached is not None:
-                            return cached[0], file.sha256
-                except (OSError, ValueError):
-                    pass
+                cached = self._read_artifact(artifact)
+                if cached is not None:
+                    return cached[0], file.sha256
             return self._parse_when_needed(file)
 
     def __call__(self, oa_item_key: str) -> tuple[SemanticPackage, AgnesEligibility]:
@@ -110,21 +107,15 @@ class DatabaseSemanticPackageLoader:
             ))
             return package, eligibility
 
-    @staticmethod
-    def _artifact(session: Session, file: ArchivedFile) -> ParseArtifact | None:
-        if file.content_object_id is None:
-            return None
-        return session.scalar(select(ParseArtifact).where(
-            ParseArtifact.content_object_id == file.content_object_id,
-            ParseArtifact.lifecycle_status == "valid",
-        ).order_by(ParseArtifact.created_at.desc(), ParseArtifact.id.desc()))
-
     def _read_artifact(self, artifact: ParseArtifact | None) -> tuple[str, str] | None:
         if artifact is None:
             return None
         try:
             path = resolve_cache_path(self._settings, artifact.output_relpath)
-            body = path.read_text(encoding="utf-8", errors="replace").strip()
+            product = path.read_bytes()
+            if hashlib.sha256(product).hexdigest() != artifact.product_sha256:
+                return None
+            body = product.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").strip()
         except (OSError, ValueError):
             return None
         if not body or artifact.quality_score is not None and artifact.quality_score < 0.5:
@@ -204,7 +195,8 @@ class DatabaseSemanticPackageLoader:
 
 def parse_with_semantic_timeout(parser_name: str, operation: Callable[[], object]) -> object:
     """Bound one MinerU semantic parse so a single attachment cannot stall a run."""
-    if parser_name != "mineru":
+    if parser_name != "mineru" or not hasattr(signal, "SIGALRM") or threading.current_thread() is not threading.main_thread():
+        # The parser enforces its own transport/subprocess timeouts on these platforms.
         return operation()
     previous = signal.getsignal(signal.SIGALRM)
     signal.signal(

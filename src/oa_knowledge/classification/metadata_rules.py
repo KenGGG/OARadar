@@ -20,7 +20,7 @@ _DATE_WRAPPER = re.compile(
 _ORDINAL_WRAPPER = re.compile(r"^\s*[（(]\s*第\s*\d+\s*次\s*[）)]\s*")
 _PERSON_ORGANIZATION = re.compile(r"^\s*(?P<person>[^()（）]+?)\s*[()（](?P<organization>[^()（）]+)[)）]\s*$")
 _FILE_TRANSFER = re.compile(r"(?:文件传阅|传阅件|【传阅】|由.+原发)")
-_SELF_ISSUERS = frozenset({"澄川星达融资租赁有限公司"})
+
 
 
 def _key(value: str) -> str:
@@ -107,7 +107,7 @@ def _document_evidence(
     for rule in config.document_number_issuers:
         if re.search(rule.pattern, document_number):
             invalid_issuer = _is_configured_person(rule.canonical_issuer, config)
-            is_self_issuer = rule.canonical_issuer in _SELF_ISSUERS
+            is_self_issuer = rule.canonical_issuer == config.self_issuer
             entries.append(
                 Evidence(
                     evidence_scope=scope,  # type: ignore[arg-type]
@@ -365,7 +365,7 @@ def resolve_configured_document_issuer(
     callers must keep that item on the internal classification path.
     """
     candidates = configured_document_candidates(text, config)
-    if len(candidates) == 1 and candidates[0][1] not in _SELF_ISSUERS:
+    if len(candidates) == 1 and candidates[0][1] != config.self_issuer:
         return candidates[0]
     return None
 

@@ -8,6 +8,7 @@ runtime cache, never below the immutable originals tree.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import re
@@ -479,12 +480,13 @@ class ParseCacheService:
             sort_keys=True,
             separators=(",", ":"),
         )
-        artifact_key = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        # Keep the full digest in a case-insensitive, compact Windows path.
+        digest = hashlib.sha256(identity.encode("utf-8")).digest()
+        artifact_key = base64.b32encode(digest).decode("ascii").rstrip("=").lower()
+        stem = f"work/parse/{artifact_key[:2]}/{artifact_key[2:]}"
         if request.purpose == 'candidate_markdown':
-            return f"work/classification-parse/{request.content_sha256[:2]}/{artifact_key}/document.md"
-        return (
-            f"work/classification-parse/{request.content_sha256[:2]}/{artifact_key}.md"
-        )
+            return f"{stem}/document.md"
+        return f"{stem}.md"
 
     def _mark_job_failed(self, job_id: int, *, error_code: str = "parse_failed") -> None:
         with self._session_factory() as session:

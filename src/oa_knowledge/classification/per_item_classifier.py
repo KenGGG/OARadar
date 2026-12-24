@@ -11,8 +11,7 @@ from .internal_classification import BusinessCategory, classify_by_content
 from .metadata_rules import configured_document_candidates, normalize_issuer
 from .schemas import PrivateClassificationConfig
 
-_SELF_ISSUER = "澄川星达融资租赁有限公司"
-CLASSIFIER_VERSION = "per-item-v4"
+CLASSIFIER_VERSION = "per-item-v10"
 _FILE_TRANSFER = re.compile(r"文件传阅|传阅件|【传阅】")
 _STRONG_INTERNAL = re.compile(
     r"内部事项呈批|印鉴(?:使用)?申请|印章使用申请|用印申请|部门章使用申请|"
@@ -20,8 +19,8 @@ _STRONG_INTERNAL = re.compile(
     r"项目(?:立项|预审|评审|投放).*?(?:申请|决议)?|出账申请|租后检查|"
     r"资产分类|采购(?:过程)?文件审核|项目[^。\n]{0,40}尽职调查的?内部请示"
 )
-_SELF_INTERNAL_DOCUMENT = re.compile(
-    r"^(?:澄川星达融资租赁有限公司|星达融资租赁|星达租赁).{0,40}(?:制度|办法|通知|决议|通讯录|董事会会议材料|发展定位|发展目标|经营规划)"
+_SELF_DOCUMENT_KIND = re.compile(
+    r"^.{0,40}(?:制度|办法|通知|决议|通讯录|董事会会议材料|发展定位|发展目标|经营规划)"
 )
 _OUTBOUND = re.compile(r"(?:报送|回复|反馈|填报).*(?:集团|监管|政府|主管部门)")
 _BUSINESS_DISBURSEMENT = re.compile(r"业务出账|项目出账|租金支付")
@@ -80,7 +79,7 @@ def classify_dossier(
     document_match = _direct_document_match(dossier, config)
     issuer_evidence = _strong_external_issuer(dossier, config)
     issuer = issuer_evidence[0] if issuer_evidence is not None else None
-    internal_lock = _strong_internal_lock(dossier, document_match, issuer_evidence)
+    internal_lock = _strong_internal_lock(dossier, document_match, issuer_evidence, config)
     if internal_lock is None and document_match is None and issuer_evidence is None:
         templates = [t for t in config.title_templates if re.search(t.pattern, dossier.normalized_title)]
         if templates and all(t.content_origin == "internal" for t in templates):
@@ -95,8 +94,8 @@ def classify_dossier(
         if dossier.primary_attachment_conflict:
             conflict = "internal_process_vs_supporting_attachment_conflict"
         elif (
-            (document_match is not None and document_match[1] != _SELF_ISSUER)
-            or (issuer_evidence is not None and issuer_evidence[0] != _SELF_ISSUER)
+            (document_match is not None and document_match[1] != config.self_issuer)
+            or (issuer_evidence is not None and issuer_evidence[0] != config.self_issuer)
         ):
             conflict = "internal_process_vs_external_supporting_document"
     elif document_match is not None:
@@ -106,7 +105,7 @@ def classify_dossier(
         match = _FILE_TRANSFER.search(dossier.title)
         origin, origin_source, origin_quote = "external", "title_rule", match.group(0)  # type: ignore[union-attr]
     elif issuer_evidence is not None:
-        if issuer_evidence[0] == _SELF_ISSUER:
+        if issuer_evidence[0] == config.self_issuer:
             origin, origin_source, origin_quote = "internal", issuer_evidence[1], issuer_evidence[2]
         else:
             origin, origin_source, origin_quote = "external", issuer_evidence[1], issuer_evidence[2]
@@ -125,10 +124,13 @@ def classify_dossier(
         )
 
     internal = classify_by_content(dossier.title, texts)
-    category = internal.business_category if internal is not None else _special_internal_category(dossier.title)
-    if category is None:
-        return _review("internal", "business_category_missing", dossier, origin_source, origin_quote)
-    evidence = internal.evidence if internal is not None else _special_internal_evidence(dossier.title)
+    if internal is not None:
+        category, evidence = internal.business_category, internal.evidence
+    else:
+        matched = _special_internal_match(dossier.title)
+        if matched is None:
+            return _review("internal", "business_category_missing", dossier, origin_source, origin_quote)
+        category, evidence = matched
     return ProposedClassification(
         "classified", "internal", category, None, None, dossier.document_number,
         internal.document_type if internal else None,
@@ -142,6 +144,7 @@ def _strong_internal_lock(
     dossier: OAEvidenceDossier,
     document_match: tuple[str, str, str | None, str] | None,
     issuer_evidence: tuple[str, str, str] | None,
+    config: PrivateClassificationConfig,
 ) -> tuple[str, str] | None:
     form_title = re.sub(r"《[^》]*》|〈[^〉]*〉", "", dossier.normalized_title)
     match = _STRONG_INTERNAL.search(form_title)
@@ -149,12 +152,15 @@ def _strong_internal_lock(
         match = None
     if match is not None:
         return "title_rule", match.group(0)
-    own_title = _SELF_INTERNAL_DOCUMENT.search(dossier.title)
-    if own_title is not None:
-        return "title_rule", own_title.group(0)[:80]
-    if document_match is not None and document_match[1] == _SELF_ISSUER:
+    if config.self_issuer:
+        names = {config.self_issuer, *(alias for alias, canonical in config.issuer_aliases.items()
+                                       if canonical == config.self_issuer)}
+        for name in sorted(names, key=len, reverse=True):
+            if dossier.title.startswith(name) and (match := _SELF_DOCUMENT_KIND.match(dossier.title[len(name):])):
+                return "title_rule", (name + match.group(0))[:80]
+    if document_match is not None and document_match[1] == config.self_issuer:
         return document_match[3], document_match[0]
-    if issuer_evidence is not None and issuer_evidence[0] == _SELF_ISSUER:
+    if issuer_evidence is not None and issuer_evidence[0] == config.self_issuer:
         return issuer_evidence[1], issuer_evidence[2]
     # An initiator is only weak context; it cannot reverse the direct issuer
     # shown by this OA's own title/header/signature.
@@ -172,6 +178,25 @@ def _strong_external_issuer(
     config: PrivateClassificationConfig,
 ) -> tuple[str, str, str] | None:
     """Require issuer context, not merely an organization name anywhere."""
+    if dossier.verified_header_issuers:
+        normalized = [config.issuer_aliases.get(name) or normalize_canonical_issuer(name, config)
+                      for name in dossier.verified_header_issuers]
+        if all(normalized):
+            source = {"visual_seal": "visual_seal", "visual_imprint": "visual_imprint"}.get(
+                dossier.verified_issuer_method, "document_header")
+            return "、".join(dict.fromkeys(normalized)), source, "、".join(dossier.verified_header_issuers)
+    if dossier.layout:
+        signed = {name: config.issuer_aliases[name] for name, _ in dossier.layout.dated_signatures
+                  if name in config.issuer_aliases}
+        if signed and len(set(signed.values())) == 1:
+            name = next(iter(signed))
+            return signed[name], "signature", name
+        if not signed:
+            headers = {config.issuer_aliases.get(name) for name in dossier.layout.red_header}
+            drafters = {config.issuer_aliases.get(name) for label, name in dossier.layout.routing_slots
+                        if label == "拟文单位"}
+            if len(headers) == 1 and None not in headers and headers == drafters:
+                return next(iter(headers)), "document_header", dossier.layout.red_header[0]
     attachment = dossier.primary_attachment
     sources = (
         ("title_rule", dossier.title),
@@ -251,8 +276,8 @@ def _canonical_issuer(
     if "、" in raw_issuer:
         parts = [_canonical_issuer(part, config) for part in raw_issuer.split("、")]
         return "、".join(sorted(set(parts), reverse=True)) if all(parts) else None
-    if raw_issuer == _SELF_ISSUER:
-        return _SELF_ISSUER
+    if raw_issuer == config.self_issuer:
+        return config.self_issuer
     resolved = normalize_issuer(raw_issuer, config.issuer_aliases)
     if resolved.canonical_issuer is not None:
         return resolved.canonical_issuer
@@ -313,17 +338,12 @@ def _dossier_texts(dossier: OAEvidenceDossier) -> tuple[str, ...]:
     return tuple(dict.fromkeys(value.strip() for value in ordered if value and value.strip()))
 
 
-def _special_internal_category(title: str) -> BusinessCategory | None:
-    if _BUSINESS_DISBURSEMENT.search(title):
-        return "02_业务项目与投放租后"
-    if _OUTBOUND.search(title):
-        return "09_对外报送与监管反馈"
+def _special_internal_match(title: str) -> tuple[BusinessCategory, str] | None:
+    if match := _BUSINESS_DISBURSEMENT.search(title):
+        return "02_业务项目与投放租后", match.group(0)
+    if match := _OUTBOUND.search(title):
+        return "09_对外报送与监管反馈", match.group(0)
     return None
-
-
-def _special_internal_evidence(title: str) -> str:
-    match = _BUSINESS_DISBURSEMENT.search(title) or _OUTBOUND.search(title)
-    return match.group(0) if match is not None else ""
 
 
 def _review(

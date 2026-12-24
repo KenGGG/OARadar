@@ -318,3 +318,33 @@ def test_manual_zero_byte_exclusion_message_is_not_title_rule() -> None:
                          matched_exclusion_keyword="manual:source_zero_byte")
     message = _manifest_status_message(row)
     assert "人工确认 OA 源附件为 0 字节" in message
+
+
+def test_done_page_uses_bulk_queries_and_filters_before_pagination(config_file):
+    from sqlalchemy import event
+    from oa_knowledge.web.console_views import done_archives_list
+
+    settings = load_settings(config_file)
+    upgrade_database(settings.database_path)
+    engine = create_db_engine(settings.database_path)
+    try:
+        with Session(engine) as session:
+            _seed_fact(session, "first", {"manifest": "skipped"})
+            for i in range(16):
+                _seed_fact(session, f"synth-{i}", {"manifest": "downloaded", "markdown": "success", "index": "success"})
+        sizes = []
+        def capture(_conn, _cursor, statement, _params, _context, _many):
+            if statement.lstrip().startswith("SELECT"):
+                sizes[-1] += 1
+
+        event.listen(engine, "before_cursor_execute", capture)
+        for size in (2, 17):
+            sizes.append(0)
+            page = done_archives_list(settings, page_size=size, engine=engine)
+            assert len(page["items"]) == size
+        event.remove(engine, "before_cursor_execute", capture)
+        assert sizes[1] == sizes[0] and sizes[1] < 25
+        filtered = done_archives_list(settings, page_size=1, engine=engine, markdown_status="转换成功")
+        assert filtered["total"] == 16 and filtered["items"][0]["simple_status"] == "completed"
+    finally:
+        engine.dispose()

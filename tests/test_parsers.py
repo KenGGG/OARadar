@@ -115,6 +115,88 @@ def test_libreoffice_version_is_valid_parse_cache_identity(monkeypatch):
     assert libreoffice_engine_version() == '24.2.7.2'  # public-release: synthetic software version, not an IP address
 
 
+def test_libreoffice_version_is_cached_for_unchanged_executable(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from oa_knowledge.parsers import libreoffice_parser
+
+    fake_exe = tmp_path / "soffice.exe"
+    fake_exe.write_text("synthetic", encoding="utf-8")
+    calls = 0
+
+    def fake_run(*_args, **_kwargs):
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(stdout="LibreOffice 24.2.7.2\n", stderr="")  # public-release: synthetic software version
+
+    libreoffice_parser._VERSION_CACHE.clear()
+    monkeypatch.setattr(libreoffice_parser, "office_executable", lambda: str(fake_exe))
+    monkeypatch.setattr(libreoffice_parser.subprocess, "run", fake_run)
+    monkeypatch.setattr(libreoffice_parser, "_ORIG_SUBPROCESS_RUN", fake_run)
+
+    assert libreoffice_parser.libreoffice_engine_version() == "24.2.7.2"  # public-release: synthetic software version
+    assert libreoffice_parser.libreoffice_engine_version() == "24.2.7.2"  # public-release: synthetic software version
+    assert calls == 1
+
+
+def test_needs_word_pdf_ocr_handles_corrupt_docx(tmp_path):
+    from oa_knowledge.parsers.libreoffice_parser import needs_word_pdf_ocr
+
+    bad_docx = tmp_path / "broken.docx"
+    # Starts with ZIP header so format router identifies docx, but archive is truncated.
+    bad_docx.write_bytes(b"PK\x03\x04corrupted")
+    assert needs_word_pdf_ocr(bad_docx, "markitdown", "") is False
+
+
+def test_preflight_opens_pdf_only_once(tmp_path, monkeypatch):
+    import fitz
+
+    pdf = tmp_path / "table.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), ("| col1 | col2 | col3 | col4 |\n" + "synthetic content " * 10))
+    doc.save(pdf)
+    doc.close()
+
+    orig_open = fitz.open
+    open_calls = 0
+
+    def counting_open(*args, **kwargs):
+        nonlocal open_calls
+        open_calls += 1
+        return orig_open(*args, **kwargs)
+
+    monkeypatch.setattr(fitz, "open", counting_open)
+    info = preflight(pdf)
+    assert open_calls == 1
+    assert info["has_tables_hint"] is True
+
+
+def test_mineru_atomic_swap_rolls_back_on_rename_failure(tmp_path, monkeypatch):
+    from oa_knowledge.parsers.mineru_parser import _replace_directory_atomically
+
+    final_dir = tmp_path / "mineru-api-v1"
+    final_dir.mkdir()
+    (final_dir / "old.md").write_text("old content", encoding="utf-8")
+
+    staging = tmp_path / ".mineru-staging-1"
+    staging.mkdir()
+    (staging / "new.md").write_text("new content", encoding="utf-8")
+
+    orig_rename = Path.rename
+
+    def flaky_rename(self: Path, target: Path):
+        if self == staging and target == final_dir:
+            raise PermissionError("simulated lock")
+        return orig_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", flaky_rename)
+    with pytest.raises(PermissionError, match="simulated lock"):
+        _replace_directory_atomically(staging, final_dir)
+
+    assert (final_dir / "old.md").read_text(encoding="utf-8") == "old content"
+    assert not list(tmp_path.glob(".mineru-api-v1.backup-*"))
+
+
 def test_scan_only_word_restores_ordered_images_lost_by_pdf_layout(tmp_path):
     from oa_knowledge.parsers.libreoffice_parser import restore_scan_pages
     import fitz
@@ -141,7 +223,7 @@ def test_word_ocr_preserves_native_terminal_text_omitted_from_ocr(tmp_path):
     md=tmp_path/'document.md';md.write_text('Main body\n')
     (tmp_path/'document_content_list.json').write_text(json.dumps([{'page_idx':0,'type':'text','text':'Main body'}]))
     assert restore_terminal_text(pdf,md)
-    assert 'Synthetic issuing authority printed on 2026-09-06' in md.read_text()
+    assert 'Synthetic issuing authority printed on 2026-09-06' in md.read_text(encoding='utf-8')
     before=md.read_bytes();assert not restore_terminal_text(pdf,md)
     assert md.read_bytes()==before
 
@@ -582,7 +664,11 @@ def test_pipeline_enqueue_nonexistent_file(tmp_path: Path) -> None:
     assert pipeline.enqueue(99999) is None
 
 
-def test_pipeline_enqueue_valid_file(tmp_path: Path) -> None:
+@pytest.mark.parametrize("name,content,corrupt", [
+    ("test.pdf", b"%PDF-1.4\nfake pdf content\n", False),
+    ("truncated.docx", b"PK\x03\x04truncated", True),
+])
+def test_pipeline_enqueue_valid_file(tmp_path: Path, name: str, content: bytes, corrupt: bool) -> None:
     """Enqueue should create a parse job for a verified file."""
     settings = Settings(app={"data_root": str(tmp_path)})
     db_path = tmp_path / "state" / "oa.db"
@@ -592,8 +678,8 @@ def test_pipeline_enqueue_valid_file(tmp_path: Path) -> None:
     # Create the actual file on disk
     raw_dir = tmp_path / "originals"
     raw_dir.mkdir(exist_ok=True)
-    pdf_file = raw_dir / "test.pdf"
-    pdf_file.write_bytes(b"%PDF-1.4\nfake pdf content\n")
+    source_path = raw_dir / name
+    source_path.write_bytes(content)
 
     with Session(engine) as session:
         item = OAItem(
@@ -604,14 +690,14 @@ def test_pipeline_enqueue_valid_file(tmp_path: Path) -> None:
 
         file_rec = ArchivedFile(
             oa_item_id=item.id,
-            attachment_key="test.pdf",
-            original_name="test.pdf",
-            local_relpath="originals/test.pdf",
+            attachment_key=name,
+            original_name=name,
+            local_relpath=source_path.relative_to(tmp_path).as_posix(),
             file_role="direct_attachment",
             source_container_key="test",
             depth=1,
             download_status="verified",
-            sha256=hashlib.sha256(pdf_file.read_bytes()).hexdigest(),
+            sha256=hashlib.sha256(content).hexdigest(),
         )
         session.add(file_rec)
         session.commit()
@@ -628,6 +714,15 @@ def test_pipeline_enqueue_valid_file(tmp_path: Path) -> None:
         assert job.engine == "markitdown"
         file_rec = session.get(ArchivedFile, file_id)
         assert file_rec.content_object_id is not None
+
+    if corrupt:
+        with pytest.raises(RuntimeError, match="^corrupted_file$"):
+            pipeline.run(job_id)
+        with Session(engine) as session:
+            job = session.get(ParseJob, job_id)
+            assert (job.status, job.error_code, job.output_relpath) == ("failed", "corrupted_file", None)
+            assert session.scalar(select(ParseArtifact).where(ParseArtifact.parse_job_id == job_id)) is None
+    engine.dispose()
 
 
 
@@ -1014,7 +1109,7 @@ def test_word_ocr_v4_keeps_terminal_text_when_last_page_empty(tmp_path):
     middle = tmp_path / "middle_json.json"
     middle.write_text(json.dumps({"pages": [{"page_idx": 0, "blocks": []}]}))
     assert restore_terminal_text(pdf, md)
-    assert "2026-10-10" in md.read_text()
+    assert "2026-10-10" in md.read_text(encoding='utf-8')
     md.write_text("Main body")
     middle.write_text(json.dumps({"pages": [{"page_idx": 0, "blocks": [{"content": [{"content": "Synthetic issuing authority already parsed"}]}]}]}))
     assert not restore_terminal_text(pdf, md)

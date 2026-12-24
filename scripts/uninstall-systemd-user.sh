@@ -11,14 +11,16 @@ SYSTEMD_DIR="$HOME/.config/systemd/user"
 SYSTEMD=(systemctl --user)
 
 "${SYSTEMD[@]}" disable --now \
+  oaradar-supervisor.service oaradar-web.service \
   oaradar-worker.service \
-  oaradar-markdown-worker.service \
+  oaradar-markdown-worker.service oaradar-daily-done.service \
   oaradar-hourly.timer \
   oaradar-nightly.timer 2>/dev/null || true
 
 for unit in \
+  oaradar-supervisor.service oaradar-web.service \
   oaradar-worker.service \
-  oaradar-markdown-worker.service \
+  oaradar-markdown-worker.service oaradar-daily-done.service \
   oaradar-hourly.service \
   oaradar-hourly.timer \
   oaradar-nightly.service \

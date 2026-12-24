@@ -5,6 +5,14 @@ import fitz
 from oa_knowledge.parsers import libreoffice_parser as parser
 
 
+def test_word_conversion_timeout_increases_for_large_scans_and_stays_bounded():
+    mib = 1024 * 1024
+    assert parser._word_conversion_timeout(0) == 180
+    assert parser._word_conversion_timeout(mib) == 180
+    assert parser._word_conversion_timeout(4 * mib + 1) == 420
+    assert parser._word_conversion_timeout(100 * mib) == 600
+
+
 def test_word_repair_never_accepts_stale_destination_pdf(tmp_path, monkeypatch):
     source = tmp_path/'synthetic.docx'
     with zipfile.ZipFile(source, 'w') as out:
@@ -17,6 +25,7 @@ def test_word_repair_never_accepts_stale_destination_pdf(tmp_path, monkeypatch):
     monkeypatch.setattr(parser, 'office_executable', lambda: 'synthetic-office')
     monkeypatch.setattr(parser, 'restore_scan_pages', lambda source, pdf: 0)
     def convert(command, **kwargs):
+        assert kwargs["timeout"] == 180
         destination = Path(command[command.index('--outdir')+1])
         assert destination != output
         with fitz.open() as document:

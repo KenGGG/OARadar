@@ -37,6 +37,35 @@ def test_retry_preserves_local_delivery_queue(config_file):
         assert tasks['normal'].status == 'queued'
 
 
+def test_competing_delivery_producers_and_consumers_only_win_once(config_file):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    queue, _ = _queue(config_file)
+    barrier = Barrier(2)
+
+    def enqueue(index):
+        barrier.wait(timeout=10)
+        return queue.enqueue_delivery('done:synthetic', 'a' * 64, inventory_id=index or None)
+
+    def claim(index):
+        barrier.wait(timeout=10)
+        return queue.claim(f'synthetic-{index}', task_ids=(task_id,))
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            assert sum(pool.map(enqueue, (0, 1))) == 1
+            assert not queue.enqueue_delivery('done:synthetic', 'a' * 64, inventory_id=1)
+            from oa_knowledge.db.models import PipelineEvent
+            with Session(queue.engine) as db:
+                assert sorted(event.event_type for event in db.query(PipelineEvent)) == [
+                    'requested_by_archive_verify', 'requested_by_daily_inventory',
+                ]
+            task_id = queue.enqueue('realtime_done', 'done:synthetic', 'archive_verify', 'synthetic-verify')
+            assert sum(task is not None for task in pool.map(claim, (0, 1))) == 1
+    finally:
+        queue.engine.dispose()
+
+
 def test_expired_local_delivery_keeps_queue_during_recovery(config_file):
     from datetime import datetime, timedelta, timezone
     queue, _ = _queue(config_file)

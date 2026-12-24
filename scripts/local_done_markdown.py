@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import csv
-import fcntl
+from oa_knowledge.platform_lock import lock_exclusive
 import hashlib
 import json
 import os
@@ -344,7 +344,7 @@ def main():
     if private.config_sha256 != scope['config_sha256'] or CLASSIFIER_VERSION != scope['classifier_version']:
         raise RuntimeError('STOP:configuration_or_classifier_changed')
     with (root / 'run.lock').open('a') as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock_exclusive(lock.fileno())
         previous = current_ledger(root)
         keys = scope['first'] if args.repeat_first else [k for k in scope['keys'] if k not in previous]
         worker = OperationWorker(settings)

@@ -1,4 +1,6 @@
 # Each synthetic alias resolves to exactly one synthetic canonical issuer.
+self_issuer: Synthetic Archive Company
 aliases:
+  SAC: Synthetic Archive Company
   SRA: Synthetic Records Authority
   Synthetic Records Authority: Synthetic Records Authority

@@ -70,7 +70,7 @@ def test_feishu_notifier_no_webhook() -> None:
 def test_feishu_notifier_rejects_public_webhook() -> None:
     """Notifier should reject non-Feishu webhook URLs."""
     import os
-    os.environ["__TEST_BAD_WEBHOOK"] = "https://evil.com/webhook"
+    os.environ["__TEST_BAD_WEBHOOK"] = "https://evil.example.com/webhook"
     try:
         with pytest.raises(ValueError, match="official domain"):
             FeishuNotifier(webhook_env="__TEST_BAD_WEBHOOK", secret_env="__NONEXISTENT")

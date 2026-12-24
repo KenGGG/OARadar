@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from pathlib import Path
 
 from sqlalchemy import select
@@ -24,7 +23,6 @@ from oa_knowledge.db.models import (
 from oa_knowledge.parsers.markitdown_parser import parse_with_markitdown
 from oa_knowledge.parsers.mineru_parser import parse_with_mineru, mineru_available
 from oa_knowledge.parsers.eligibility import evaluate_eligibility
-from oa_knowledge.parsers.quality import assess_quality
 from oa_knowledge.parsers.router import ParseResult, preflight
 from oa_knowledge.runtime_paths import ensure_owned_directory, resolve_cache_path, resolve_original_path
 
@@ -346,6 +344,9 @@ class ParsePipeline:
 
             # Execute parse
             try:
+                from oa_knowledge.parsers.format_router import detect_format, validate_docx_container
+
+                validate_docx_container(file_path, detect_format(file_path))
                 if engine_name == "markitdown":
                     result = parse_with_markitdown(file_path, output_dir=output_dir)
                 elif engine_name == "mineru":

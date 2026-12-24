@@ -59,6 +59,11 @@ def test_foreign_affairs_group_in_title_requires_matching_official_body_filename
     assert (issuer, False) in _external_evidence(rules, title, [f'（正文）{caption}.ceb'], [])
     assert (issuer, False) not in _external_evidence(rules, title, [f'（附件）{caption}.ceb'], [])
     assert (issuer, False) not in _external_evidence(rules, title, [f'（正文）{caption}（修订）.ceb'], [])
+    alternate_issuer = '澄川市应急演练指挥部办公室保障组'
+    alternate_caption = caption.replace(issuer, alternate_issuer)
+    marked = f'（正文）{alternate_caption}.ceb'
+    assert (alternate_issuer, False) in _external_evidence(rules, alternate_caption, [marked], [])
+    assert (alternate_issuer, False) not in _external_evidence(rules, title, [marked], [])
 
 
 def test_foreign_affairs_reminder_uses_issuing_office_not_upstream_authority():
@@ -73,6 +78,9 @@ def test_foreign_affairs_reminder_uses_issuing_office_not_upstream_authority():
     assert _external_evidence(rules, '温馨提示', [], [body]) == [('区委外办', True)]
     assert not _external_evidence(rules, '温馨提示', [], [body.replace('报送我办', '请自行留存')])
     assert not _external_evidence(rules, '其他提示', [], [body])
+    alternative = body.replace('温馨提示', '办理提示').replace('外办', '联络办')
+    assert _external_evidence(rules, '办理提示', [], [alternative]) == [('区委联络办', True)]
+    assert not _external_evidence(rules, '办理提示', [], [alternative.replace('区委联络办', '区委协调办')])
 
 
 def test_national_security_poster_uses_repeated_publisher_imprint():
@@ -88,6 +96,10 @@ def test_national_security_poster_uses_repeated_publisher_imprint():
     assert _external_evidence(rules, title, [], [body]) == [('国安宣工作室', True)]
     assert not _external_evidence(rules, title, [], [body.replace('2099年415', '2098年415')])
     assert not _external_evidence(rules, title, [], [body.replace('国安宣工作室', '合成工作室', 1)])
+    alternative = body.replace('全民国家安全教育日', '合成教育日').replace('国安宣工作室', '星河工作室')
+    assert _external_evidence(rules, '2099年合成教育日宣传海报', [], [alternative]) == [('星河工作室', True)]
+    assert not _external_evidence(rules, title, [], [body.replace('合成二.jpg', '合成一.jpg')])
+    assert not _external_evidence(rules, title, [], [body.replace('4·15', '4·16')])
 
 
 def test_unparsed_forwarded_word_requires_matching_letter_and_dated_issuer(tmp_path):
@@ -164,6 +176,10 @@ def test_municipal_approval_cover_requires_explicit_incoming_agency():
             '<tr><td>来文单位</td><td>市委办公厅</td></tr></table>')
     assert _municipal_approval_cover_issuer(rules, title, filename, body) == '中共澄川市委办公厅'
     assert not _municipal_approval_cover_issuer(rules, title, filename, body.replace('来文单位', '抄送单位'))
+    duplicate = body.replace('<td>来文单位', '<td>来文单位</td><td>合成其他单位</td><td>来文单位')
+    nested = body.replace('<tr><td>来文单位', '<tr><td><table><tr><td>来文单位') + '</td></tr></table>'
+    assert not _municipal_approval_cover_issuer(rules, title, filename, duplicate)
+    assert not _municipal_approval_cover_issuer(rules, title, filename, nested)
     assert not _municipal_approval_cover_issuer(rules, title, filename, body.replace('合成议题', '另一议题'))
     forwarded = body.replace('>市委办公厅</td></tr></table>', '>合成同志处</td></tr>'
                              f'<tr><td colspan="4">【内容摘要】市委办公厅转来{table_caption}。</td></tr></table>')
@@ -232,10 +248,18 @@ def test_district_workbook_contact_requires_explicit_sender_in_follow_up():
              '（联系人：合成人；联系电话：12345678）')
     initial = '来文称：' + quote
     follow_up = '国资局合政通转来通知，称，' + quote
-    assert _district_workbook_request_contact(rules, initial) == ('合成人', '12345678')
-    assert _district_workbook_request_contact(rules, follow_up, explicit_sender=True) == ('合成人', '12345678')
-    assert not _district_workbook_request_contact(rules, initial, explicit_sender=True)
-    assert not _district_workbook_request_contact(rules, follow_up.replace('报给区国资局', '报给其他单位'), explicit_sender=True)
+    from oa_knowledge.source_library.external import _workbook_caption
+    caption = _workbook_caption(rules, '附件7：每周合成核验表（非涉密）.xlsx')
+    assert caption == '合成核验表'
+    assert not _district_workbook_request_contact(rules, initial, caption=caption)
+    assert _district_workbook_request_contact(rules, initial.replace('工作进度表', caption), caption=caption)
+    assert _district_workbook_request_contact(rules, initial, caption='工作进度表') == ('合成人', '12345678')
+    assert _district_workbook_request_contact(rules, follow_up, caption='工作进度表', explicit_sender=True) == ('合成人', '12345678')
+    assert not _district_workbook_request_contact(rules, initial, caption='工作进度表', explicit_sender=True)
+    rewritten = follow_up.replace('接省国资委通知，根据国务院国资委、省政府专项工作要求', '收到省国资委通知').replace('报给', '报送至')
+    assert _district_workbook_request_contact(rules, rewritten, caption='工作进度表', explicit_sender=True) == ('合成人', '12345678')
+    assert not _district_workbook_request_contact(rules, rewritten.replace('收到省国资委', '未收到省国资委'), caption='工作进度表', explicit_sender=True)
+    assert not _district_workbook_request_contact(rules, follow_up.replace('报给区国资局', '报给其他单位'), caption='工作进度表', explicit_sender=True)
 
 
 def test_district_inspection_issuer_requires_first_person_request_and_same_assigned_item():
@@ -270,6 +294,10 @@ def test_exchange_notice_drafting_agency_requires_matching_caption_and_deadline(
             '<tr><td>交换类型</td><td>外部文</td></tr>'
             '<tr><td>内容摘要</td><td>请于2099年4月10日下班前将意见书面报告我局。</td></tr></table>')
     assert _exchange_notice_drafting_agency(rules, title, '公文交换表.png', companion, body) == '合成监管局'
+    spec = specification()
+    spec['mappings']['group_organizations'][0]['issuer_name_pattern'] = '星浦区公共服务局'
+    group_body = body.replace('合成监管局', '星浦区公共服务局')
+    assert not _exchange_notice_drafting_agency(ArchiveRules(spec), title, '公文交换表.png', companion, group_body)
     assert not _exchange_notice_drafting_agency(rules, title, '公文交换表.png', companion, body.replace('4月10日', '4月11日'))
     assert not _exchange_notice_drafting_agency(rules, title, '公文交换表.png', '文件分送表（另一事项）.ofd', body)
     assert not _exchange_notice_drafting_agency(rules, title, '公文交换表.png', companion, body.replace('来文单位</td><td>', '来文单位</td><td>合成其他局'))
@@ -289,6 +317,15 @@ def test_audit_relay_uses_explicit_sender_and_preserves_unmapped_audit_office():
     notice = '（二次办理）省审计厅紧急通知，要求补充提交相关材料。'
     assert ('省审计厅', True) in _external_evidence(rules, '合成审计资料需求清单', [], [notice])
     assert ('省审计厅', True) not in _external_evidence(rules, '合成会议纪要', [], [notice])
+    checklist = '合成审计补充材料清单'
+    forwarded = '【区国资局转发来附表称】接星河市审计局专项审计通知，请核对。'
+    evidence = _external_evidence(rules, checklist, [], [forwarded])
+    assert ('合成监管局', True) in evidence
+    assert ('星河市审计局', True) not in evidence
+    assert ('星河市审计局', True) in _external_evidence(rules, checklist, [], [notice.replace('省审计厅', '星河市审计局')])
+    spec['mappings']['external_organizations'][0]['issuer_name_pattern'] = '区公共服务局'
+    renamed = relay.replace('区国资局', '区公共服务局').replace('市国资委', '市服务局')
+    assert ('合成监管局', True) in _external_evidence(ArchiveRules(spec), '关于报送培训材料的通知', [], [renamed])
 
 
 def test_audit_statistics_notice_requires_year_and_printed_audit_bureau():
@@ -296,15 +333,15 @@ def test_audit_statistics_notice_requires_year_and_printed_audit_bureau():
     from oa_knowledge.source_library import _external_evidence
 
     rules = ArchiveRules(specification())
-    title = '关于开展2025年度合成样表校对的通知'
+    title = '关于开展2097年度合成样表校对的通知'
     body = (
-        '## 关于开展 2025 年度内部审计\n## 统计工作的通知\n区属各有关单位:\n'
-        '合成正文。\n请请核验2025年合成样表。\n合成附件。\n'
+        '## 关于开展 2097 年度合成样表\n## 校对的通知\n各示例单位:\n'
+        '合成正文。\n请核验2097年合成样表。\n合成附件。\n'
         '澄川市星浦区审计局\n合成印章。'
     )
     expected = ('澄川市星浦区审计局', True)
     assert expected in _external_evidence(rules, title, [], [body])
-    assert expected not in _external_evidence(rules, title.replace('2025', '2024'), [], [body])
+    assert expected not in _external_evidence(rules, title.replace('2097', '2096'), [], [body])
     assert expected not in _external_evidence(rules, title, [], [body.replace('澄川市星浦区审计局', '')])
 
 
@@ -317,6 +354,11 @@ def test_regulatory_rating_uses_explicit_alliance_notice():
     body = '收联盟通知，我司2025年度监管评级省局初评结果为合成值。\n省局主要扣分项如下：'
     assert ('联盟', True) in _external_evidence(rules, title, [], [body])
     assert not _external_evidence(rules, title, [], [body.removeprefix('收联盟通知，')])
+    alternative = body.replace('联盟', '星河协会').replace('监管评级', '服务质量')
+    alternate_title = title.replace('联盟', '星河协会').replace('监管评级', '服务质量')
+    assert ('星河协会', True) in _external_evidence(rules, alternate_title, [], [alternative])
+    assert not _external_evidence(rules, alternate_title, [], [alternative.replace('星河协会', '云川协会')])
+    assert not _external_evidence(rules, alternate_title, [], [alternative.replace('服务质量', '项目进度')])
 
 
 def test_leadership_instruction_uses_office_from_title_bound_routing_form():
@@ -350,6 +392,10 @@ def test_appliance_subsidy_invitation_requires_dated_seal():
     assert ('澄川市星浦区商务局', True) in _external_evidence(rules, title, [], [body])
     assert not _external_evidence(rules, title, [], [body.rsplit('\n', 1)[0]])
     assert not _external_evidence(rules, title, [], [body.replace('<summary>seal</summary>', '')])
+    alternate_title = '关于征集展会意见的函'
+    alternate_body = body.replace(title, alternate_title).replace('区商务号', '区商务局')
+    assert ('澄川市星浦区商务局', True) in _external_evidence(rules, alternate_title, [], [alternate_body])
+    assert not _external_evidence(rules, title, [], [alternate_body.replace('区商务局', '区商务号')])
 
 
 def test_split_special_work_issuer_requires_caption_and_date():
@@ -364,6 +410,11 @@ def test_split_special_work_issuer_requires_caption_and_date():
         ('合成的为基层减负工作机制若干措施', '各区委、区政府，市直局以上单位',
          '市层面整治形式主义', '为基层减负专项工作机制',
          '市层面整治形式主义为基层减负专项工作机制'),
+        ('关于开展合成培训的通知', '各成员单位',
+         '中共澄川市星浦区委文化建设', '领导小组办公室（代章）',
+         '中共澄川市星浦区委文化建设领导小组办公室'),
+        ('关于合成事项的通知', '各区委、区政府，市直局以上单位',
+         '市层面公共服务', '协同管理专项工作机制', '市层面公共服务协同管理专项工作机制'),
     ]:
         body = f'# {title}\n{audience}：\n合成正文。\n{first}\n{second}\n2025年3月4日'
         assert (issuer, True) in _external_evidence(rules, title, [], [body])
@@ -385,6 +436,14 @@ def test_rural_task_force_uses_heading_with_dated_seal_on_behalf():
     assert (name, True) in _external_evidence(rules, caption, [], [body])
     assert (name, True) not in _external_evidence(rules, '其他通知', [], [body])
     assert (name, True) not in _external_evidence(rules, caption, [], [body.rsplit('\n', 1)[0]])
+    alternate = body.replace('百县千镇万村高质量发展工程', '星河计划').replace('乡村振兴', '公共服务')
+    alternate_name, alternate_caption = [line.lstrip('# ') for line in alternate.splitlines()[:2]]
+    assert (alternate_name, True) in _external_evidence(rules, alternate_caption, [], [alternate])
+    wrong_seal = alternate.replace('\n“星河计划”\n', '\n“云川计划”\n')
+    assert (alternate_name, True) not in _external_evidence(rules, alternate_caption, [], [wrong_seal])
+    for prefix, matches in [('区“星计”公共服务专班', True), ('区“云川”公共服务专班', False)]:
+        evidence = _external_evidence(rules, prefix + alternate_caption, [], [alternate])
+        assert ((alternate_name, True) in evidence) == matches
 
 
 def test_obituary_uses_joint_signature_only_for_matching_person():
@@ -399,6 +458,107 @@ def test_obituary_uses_joint_signature_only_for_matching_person():
     rules = ArchiveRules(specification())
     assert set(_external_evidence(rules, '讣告（合成人）', [], [body])) == {(name, True) for name in names}
     assert not _external_evidence(rules, '讣告（另一人）', [], [body])
+    alternate = body.replace('老干部局', '组织部')
+    assert set(_external_evidence(rules, '讣告（合成人）', [], [alternate])) == {
+        (name.replace('老干部局', '组织部'), True) for name in names
+    }
+    single = body.replace(names[1], '')
+    assert (names[1], True) not in _external_evidence(rules, '讣告（合成人）', [], [single])
+    different_offices = body.replace('老干部局', '组织部', 1)
+    assert (names[0], True) not in _external_evidence(rules, '讣告（合成人）', [], [different_offices])
+
+
+def test_notice_requires_repeated_department_above_seal_number():
+    from oa_knowledge.archive_classification import ArchiveRules
+    from oa_knowledge.source_library import _external_evidence
+
+    rules = ArchiveRules(specification())
+    title = '关于开展合成培训的通知'
+    issuer = '中共星浦区委组织部'
+    body = f'{title}\n区属各单位：\n主讲人来自{issuer}。\n{issuer}\n{issuer}\n123456789'
+    assert (issuer, True) in _external_evidence(rules, title, [], [body])
+    speaker_only = body.split('。')[0] + '。'
+    assert (issuer, True) not in _external_evidence(rules, title, [], [speaker_only])
+
+
+def test_case_collection_checks_topic_and_named_organizer():
+    from oa_knowledge.archive_classification import ArchiveRules
+    from oa_knowledge.source_library import _external_evidence
+
+    rules = ArchiveRules(specification())
+    title = '2099年度公共服务案例征集通知'
+    host = '星河合成协会'
+    body = f'{title}\n各会员单位：\n根据年度安排，{host}将组织开展案例征集。\n一、主办单位\n{host}'
+    assert (host, True) in _external_evidence(rules, title, [], [body])
+    assert (host, True) not in _external_evidence(rules, title.replace('公共服务', '公共文化'), [], [body])
+    other = body.replace(host + '将组织开展', host + '提供支持，云川协会将组织开展')
+    assert (host, True) not in _external_evidence(rules, title, [], [other])
+
+
+def test_secretariat_requires_matching_collection_and_summary_organization():
+    from oa_knowledge.archive_classification import ArchiveRules
+    from oa_knowledge.source_library import _external_evidence
+
+    rules = ArchiveRules(specification())
+    title = '关于填报公共服务反馈表的事项'
+    body = '根据《澄川公共服务工作机制》，星河协会秘书处现向各单位征集建议。\n星河协会将统一梳理汇总建议。'
+    issuer = ('星河协会秘书处', True)
+    assert issuer in _external_evidence(rules, title, [], [body])
+    assert issuer not in _external_evidence(rules, title, [], [body.replace('星河协会将', '云川协会将')])
+
+
+def test_statistical_report_checks_origin_year_and_collection_context():
+    from oa_knowledge.archive_classification import ArchiveRules
+    from oa_knowledge.source_library import _external_evidence
+
+    rules = ArchiveRules(specification())
+    title = '2099年统计年报资料报送通知'
+    body = '接星河统计局通知，将进行2099年年报资料上报。\n请在合成数据采集系统填报调查单位基本情况。'
+    issuer = ('星河统计局', True)
+    assert issuer in _external_evidence(rules, title, [], [body])
+    for mismatch in (body.replace('2099', '2098'), body.replace('数据采集系统', '页面'), body.replace('通知', '建议')):
+        assert issuer not in _external_evidence(rules, title, [], [mismatch])
+
+
+def test_incoming_sender_respects_private_organization_category():
+    from oa_knowledge.archive_classification import ArchiveRules
+    from oa_knowledge.source_library import _external_evidence
+
+    sender = '星浦区公共服务局'
+    body = f'近日收到{sender}发来的材料。'
+    spec = specification()
+    records = spec['mappings']
+    records['external_organizations'][0]['issuer_name_pattern'] = sender
+    assert ('合成监管局', True) in _external_evidence(ArchiveRules(spec), '', [], [body])
+    records['group_organizations'][0]['issuer_name_pattern'] = sender
+    assert not _external_evidence(ArchiveRules(spec), '', [], [body])
+    records['external_organizations'].clear()
+    assert not _external_evidence(ArchiveRules(spec), '', [], [body])
+
+
+def test_receipt_names_sender_only_for_matching_letter():
+    from oa_knowledge.archive_classification import ArchiveRules
+    from oa_knowledge.source_library import _external_evidence
+
+    rules = ArchiveRules(specification())
+    title = '合成交付告知函'
+    issuer = ('星河合成服务有限公司', True)
+    body = f'{title}\n我单位已收到{issuer[0]}《{title}》。'
+    assert issuer in _external_evidence(rules, title, [], [body])
+    assert issuer not in _external_evidence(rules, title, [], [body.replace(f'《{title}》', '《其他告知函》')])
+
+
+def test_initiative_requires_matching_caption_and_dated_joint_office():
+    from oa_knowledge.archive_classification import ArchiveRules
+    from oa_knowledge.source_library import _external_evidence
+
+    rules = ArchiveRules(specification())
+    title = '关于合成文化活动的倡议书'
+    body = f'{title}\n各单位：\n合成正文。\n星浦区公共文化工作\n联席会议办公室（代章）\n2025年3月4日'
+    issuer = ('星浦区公共文化工作联席会议办公室', True)
+    assert issuer in _external_evidence(rules, '【文件传阅】' + title, [], [body])
+    assert issuer not in _external_evidence(rules, '其他倡议书', [], [body])
+    assert issuer not in _external_evidence(rules, title, [], [body.rsplit('\n', 1)[0]])
 
 
 def test_exhibition_invitation_uses_host_confirmed_by_seal():
@@ -414,6 +574,16 @@ def test_exhibition_invitation_uses_host_confirmed_by_seal():
     assert ('澄川合成博物馆', True) in _external_evidence(rules, title, [], [body])
     assert not _external_evidence(rules, title, [], [body.replace('主办', '协办')])
     assert not _external_evidence(rules, '“其他历史文化特展”邀请函', [], [body])
+    cohost = body.replace('由澄川合成博物馆主办', '由星河文化中心主办、澄川合成博物馆协办')
+    assert ('澄川合成博物馆', True) not in _external_evidence(rules, title, [], [cohost])
+    alternate = body.replace('合成历史文化特展', '星河交流会').replace('澄川合成博物馆', '星河文化中心')
+    assert ('星河文化中心', True) in _external_evidence(rules, '“星河交流会”邀请函', [], [alternate])
+    for statement in ('由澄川合成博物馆、星河文化中心联合主办的“合成历史文化特展”',
+                      '“合成历史文化特展”由星河文化中心、澄川合成博物馆联合主办'):
+        joint = body.replace('由澄川合成博物馆主办的“合成历史文化特展”', statement)
+        assert ('澄川合成博物馆', True) in _external_evidence(rules, title, [], [joint])
+    unrelated = body.replace('主办的', '主办的“其他活动”，另有星河文化中心主办的')
+    assert ('澄川合成博物馆', True) not in _external_evidence(rules, title, [], [unrelated])
 
 
 def test_split_decree_and_issuing_group_require_matching_caption():
@@ -435,6 +605,33 @@ def test_split_decree_and_issuing_group_require_matching_caption():
     assert (name, True) not in _external_evidence(rules, title, [], [notice.rsplit('\n', 1)[0]])
 
 
+def test_bulletin_checks_series_issue_and_date_against_byline():
+    from oa_knowledge.archive_classification import ArchiveRules
+    from oa_knowledge.source_library import _external_evidence
+
+    rules = ArchiveRules(specification())
+    title = '20990304文化简报（第12期）'
+    issuer = '星浦区委宣传部（区委文化办）'
+    body = f'澄川开发区星浦区文化简报\n2099年第12期\n{issuer} 2099年3月4日'
+    assert (issuer, True) in _external_evidence(rules, title, [], [body])
+    for mismatch in (body.replace('文化简报', '教育简报'), body.replace('12期', '13期'), body.replace('4日', '5日')):
+        assert (issuer, True) not in _external_evidence(rules, title, [], [mismatch])
+
+
+def test_joint_school_notice_requires_matching_subject_and_office():
+    from oa_knowledge.archive_classification import ArchiveRules
+    from oa_knowledge.source_library import _external_evidence
+
+    rules = ArchiveRules(specification())
+    schools = ('中共澄川开发区工委党校', '中共澄川市星浦区委党校')
+    subject = '关于开展合成培训的通知'
+    title = '党校' + subject
+    body = '澄浦校〔2099〕2号\n' + ''.join(schools) + subject + '\n星浦区委党校办公室'
+    assert all((name, True) in _external_evidence(rules, title, [], [body]) for name in schools)
+    for mismatch in (body.replace('培训', '调研'), body.replace('办公室', '资料室')):
+        assert not all((name, True) in _external_evidence(rules, title, [], [mismatch]) for name in schools)
+
+
 def test_news_dateline_requires_matching_item_title():
     from oa_knowledge.archive_classification import ArchiveRules
     from oa_knowledge.source_library import _external_evidence
@@ -448,6 +645,20 @@ def test_news_dateline_requires_matching_item_title():
     assert ('新华社', True) in _external_evidence(rules, title, [], [article])
     assert ('新华社', True) not in _external_evidence(rules, '合成会议纪要', [], [article])
     assert ('新华社', True) not in _external_evidence(rules, title, [], [article.replace('新华社合成市3月4日电', '')])
+    alternative = article.replace('新华社', '星河通讯社')
+    assert ('星河通讯社', True) in _external_evidence(rules, title, [], [alternative])
+    assert ('星河通讯社', True) not in _external_evidence(rules, title, [], [alternative.replace('星河通讯社合成市', '云川通讯社合成市')])
+
+
+def test_approval_cover_fields_require_both_labels_on_one_form():
+    from oa_knowledge.source_library.text_helpers import single_form_fields
+
+    title = '<tr><td>文件标题</td><td>合成事项</td></tr>'
+    sender = '<tr><td>来文单位</td><td>合成单位</td></tr>'
+    labels = ('文件标题', '来文单位')
+    assert not single_form_fields(f'<table>{title}</table><table>{sender}</table>', labels)
+    assert not single_form_fields(f'<table>{title}{sender}{sender}</table>', labels)
+    assert not single_form_fields(f'<table>{title}<tr><td><TABLE>{sender}</TABLE></td></tr></table>', labels)
 
 
 def test_approval_cover_sender_requires_matching_item_title(tmp_path):
@@ -511,11 +722,15 @@ def test_district_report_opening_identifies_the_reporting_agency():
     from oa_knowledge.archive_classification import ArchiveRules
     rules = ArchiveRules(specification())
     heading = '## 关于 2025 年 8 月星浦区合成服务工作情况的通报'
-    audience = '各示例单位：'
+    audience = '示例区各单位：'
     opening = '区合成服务局对全区服务运行开展监测，现将本月合成服务工作情况通报如下：'
     assert _external_evidence(rules, '', [], ['\n'.join([heading, audience, opening])]) == [('星浦区合成服务局', True)]
     assert not _external_evidence(rules, '', [], ['\n'.join([heading, audience, '根据' + opening])])
     assert not _external_evidence(rules, '', [], ['\n'.join([heading, '内部参考：', opening])])
+    report = '\n'.join([heading, audience, opening])
+    caption = '关于2025年8月星浦区合成服务工作情况的通报'
+    assert ('星浦区合成服务局', True) in _external_evidence(rules, '【文件传阅】' + caption, [], [report])
+    assert ('星浦区合成服务局', True) not in _external_evidence(rules, caption.replace('8月', '9月'), [], [report])
 
 
 def test_registered_agency_explicit_relay_label_identifies_incoming_source():
@@ -529,6 +744,45 @@ def test_registered_agency_explicit_relay_label_identifies_incoming_source():
     assert not _external_evidence(rules, '', [], [label.replace('合成监管局', '合成集团')])
     assert _external_evidence(rules, '', [], ['【9月27日】关于合成事项的通知\n' + label.replace('合政通发来附表', '微信转发来材料')]) == [('合成监管局', True)]
     assert not _external_evidence(rules, '', [], ['【合成监管局通过合政通转发来附表】接合成上级机关通知，请办理。'])
+
+
+def test_board_resolution_requires_group_name_and_matching_number():
+    from oa_knowledge.archive_classification import ArchiveRules
+    from oa_knowledge.source_library.corporate import _corporate_evidence
+
+    spec = specification()
+    company = '星河文化集团有限公司'
+    spec['regional_profile']['aliases'][company] = '合成集团'
+    rules = ArchiveRules(spec)
+    title = '星河文化董事会决议 [2099]12号'
+    body = f'{company}董事会决议\n[2099]12号\n{company}合成事项'
+    assert [category for category, _ in _corporate_evidence(rules, title, [body])] == ['GROUP']
+    assert not _corporate_evidence(rules, title.replace('12号', '13号'), [body])
+    spec['mappings']['external_organizations'][0]['issuer_name_pattern'] = '合成集团'
+    assert not _corporate_evidence(ArchiveRules(spec), title, [body])
+    spec['mappings']['external_organizations'][0]['issuer_name_pattern'] = '合成监管局'
+    legacy = '澄川开发区金融控股集团有限公司'
+    spec['mappings']['group_organizations'][0]['issuer_name_pattern'] = '澄川开发区控股集团有限公司'
+    legacy_title = title.replace('星河文化', '开发区金控')
+    legacy_body = body.replace(company, legacy)
+    assert _corporate_evidence(ArchiveRules(spec), legacy_title, [legacy_body])
+    spec['regional_profile']['aliases'][legacy] = '合成监管局'
+    assert not _corporate_evidence(ArchiveRules(spec), legacy_title, [legacy_body])
+
+
+def test_quarterly_meeting_uses_matching_agenda_and_group_signature():
+    from oa_knowledge.archive_classification import ArchiveRules
+    from oa_knowledge.source_library.corporate import _corporate_evidence
+
+    rules = ArchiveRules(specification())
+    title = '运营中心2099年第2季度工作交流会'
+    body = f'一、会议名称：{title}\n二、地点：集团公司会议室\n三、集团运营部汇报集团近期工作\n合成集团'
+    assert [record['name'] for _, record in _corporate_evidence(rules, title, [body])] == ['合成集团']
+    assert not _corporate_evidence(rules, title.replace('2季度', '3季度'), [body])
+    spec = specification()
+    spec['mappings']['external_organizations'][0]['issuer_name_pattern'] = '中共合成集团委员会'
+    conflicted = body.replace('\n合成集团', '\n中共合成集团委员会')
+    assert not _corporate_evidence(ArchiveRules(spec), title, [conflicted])
 
 
 def test_corporate_rename_requires_matching_notice_and_explicit_issuer():
@@ -549,10 +803,10 @@ def test_meeting_filing_and_secretariat_imprint_prove_registered_office():
     spec = specification()
     name = '澄川市合成区人民政府办公室'
     spec['mappings']['external_organizations'][0].update(name=name, issuer_name_pattern=name + '|区政府办公室')
-    rules = ArchiveRules(spec)
-    filing = '区政府办会务科 办文编号：示例会议纪要[2025]7 号'
-    assert _external_evidence(rules, '会议议定事项（示例会议纪要[2025]7号）', [], [filing]) == [(name, True)]
-    assert not _external_evidence(rules, '会议议定事项（示例会议纪要[2025]8号）', [], [filing])
+    rules = ArchiveRules(spec, regional_config={'meeting_code_prefixes': ['合府议定事项']})
+    filing = '区政府办会务科 办文编号：合府议定事项[2025]7 号'
+    assert _external_evidence(rules, '会议议定事项（合府议定事项[2025]7号）', [], [filing]) == [(name, True)]
+    assert not _external_evidence(rules, '会议议定事项（合府议定事项[2025]8号）', [], [filing])
     imprint = name + '秘书科 2025 年 7 月 1 日印发'
     assert _external_evidence(rules, '合成会议纪要', [], [imprint]) == [(name, True)]
     assert not _external_evidence(rules, '合成参考资料', [], [imprint])
@@ -619,6 +873,8 @@ def test_external_group_notice_requires_letterhead_number_and_matching_caption()
     body = name + '文件\n合产投〔2025〕1号\n' + caption
     assert _external_evidence(rules, '【文件传阅】' + caption, [], [body]) == [(name, True)]
     assert not _external_evidence(rules, '合成参考材料', [], [body])
+    unrelated = caption.replace('合成产投集团', '云川服务集团')
+    assert (name, True) not in _external_evidence(rules, unrelated, [], [body.replace(caption, unrelated)])
 
 
 def test_thank_you_letter_recognizes_two_office_letterhead_names():
@@ -710,6 +966,9 @@ def test_rectification_report_uses_literal_dated_office_signature():
     body = title + '\n合成正文。\n2025年7月1日\n' + name
     assert _external_evidence(rules, title, [], [body]) == [(name, True)]
     assert not _external_evidence(rules, title, [], [body.replace('2025年7月1日', '合成说明')])
+    alternate = body.replace('涉整改工单', '公共服务').replace(name, '区公共服务领导小组办公室')
+    assert ('区公共服务领导小组办公室', True) in _external_evidence(rules, '合成公共服务情况周报', [], [alternate])
+    assert not _external_evidence(rules, '其他公共服务情况周报', [], [alternate])
 
 
 def test_park_committee_short_heading_requires_dated_full_signature():
@@ -968,6 +1227,9 @@ def test_signature_before_long_annex_is_recognized(tmp_path):
         result=classify_library_item(db,settings,db.scalar(select(OAManifestItem)))
         assert result['archive_category_id']=='EXTERNAL'
         assert result['classification_source']=='body_issuer_label'
+        assert result['body_issuer_evidence'] == ['dated_signature']
+        assert result['body_issuer_sources'] == ['other_file']
+        assert '带日期的落款' in result['classification_reason']
 
 
 def test_directory_uses_original_title_date_and_collision_number(tmp_path):
@@ -1071,7 +1333,7 @@ def test_pipeline_uses_five_sources_without_legacy_private_configuration(tmp_pat
     calls=[]
     queue=SimpleNamespace(advance=lambda *args,**kwargs:calls.append(args),complete=lambda *args:None)
     worker=SimpleNamespace(settings=settings,engine=engine,owner='synthetic-worker',production_queue=queue)
-    task=SimpleNamespace(id=90001,logical_item_key='done:synthetic')
+    task=SimpleNamespace(id=90001,logical_item_key='done:synthetic',payload_json='{}')
     OperationWorker._pipeline_classify(worker,task)
     assert calls==[(90001,'synthetic-worker','index_publish')]
 

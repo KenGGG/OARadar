@@ -354,7 +354,8 @@ def validate_vault(target: Path, expected_items: int) -> dict:
             if name not in stems and not (target/f"{candidate}.md").is_file(): broken.append(f"{note.relative_to(target)} -> {candidate}")
     duplicate_ids=[]; seen=set()
     for note in overview:
-        text=note.read_text(encoding='utf-8'); match=re.search(r"^logical_item_id:\s*['\"]?([^'\"\n]+)",text,re.M)
+        text = note.read_text(encoding="utf-8")
+        match = re.search(r"^logical_item_id:\s*['\"]?([^'\"\n]+)", text, re.M)
         if match:
             if match.group(1) in seen: duplicate_ids.append(match.group(1))
             seen.add(match.group(1))

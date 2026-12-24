@@ -1,13 +1,12 @@
 import { api, postApi, patchApi, putApi, deleteApi } from "../lib/api"
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import {
   Archive, Bell, BookOpen, BrainCircuit, Pencil, Save, Trash2, X,
 } from "lucide-react"
-import type { SettingsData } from "../App"
+import { Field, NumberField, Toggle, SecretState, type SettingsData } from "../components/shared"
 import { ArchiveClassificationSettings } from "./ArchiveClassificationSettings"
 import { TitleRuleSettings } from "./TitleRuleSettings"
 import { ServiceHealthPanel } from "./ServiceHealthPanel"
-import { Field, NumberField, Toggle, SecretState } from "../App"
 
 type TitleExclusionPolicy = { id: number; pattern: string; action: string; scope: string; enabled: boolean; updated_at: string | null }
 
@@ -19,6 +18,11 @@ export function SimpleSettingsView({ initial, onDirtyChange }: {
   initial: SettingsData; onDirtyChange?: (dirty: boolean) => void
 }) {
   const [form, setForm] = useState<SettingsData>(initial)
+  function updateProxy(fields: Partial<Pick<NonNullable<SettingsData["pending_proxy"]>, "enabled" | "base_url" | "model">>) {
+    setForm(value => value.pending_proxy
+      ? { ...value, pending_proxy: { ...value.pending_proxy, ...fields } }
+      : value)
+  }
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState("")
   const [titleKeywords, setTitleKeywords] = useState("")
@@ -49,14 +53,14 @@ export function SimpleSettingsView({ initial, onDirtyChange }: {
     window.addEventListener("beforeunload", preventDiscard)
     return () => window.removeEventListener("beforeunload", preventDiscard)
   }, [])
-  const loadPolicies = async () => {
+  const loadPolicies = useCallback(async () => {
     const result = await api<TitleExclusionPolicy[]>("/api/policies")
     setPolicies(result.filter(policy => policy.scope === "title"))
     setPolicyError("")
-  }
+  }, [])
   useEffect(() => {
     void loadPolicies().catch(reason => setPolicyError(`关键词读取失败：${reason instanceof Error ? reason.message : "请重试"}`))
-  }, [])
+  }, [loadPolicies])
 
   const saveTitleKeywords = async () => {
     if (!titleKeywords.trim()) return
@@ -135,14 +139,14 @@ export function SimpleSettingsView({ initial, onDirtyChange }: {
   return <section className="settings-stack settings-page">
     <header className="settings-page-header">
       <div><h2>系统设置</h2><p>调整本地处理与通知设置；下载筛选规则在下方预演并单独保存。</p></div>
-      <button className="button-primary" onClick={() => void save()} disabled={saving || !commonDirty}><Save size={16}/>{saving ? "保存中" : "保存通用设置"}</button>
+      <button type="button" className="button-primary" onClick={() => void save()} disabled={saving || !commonDirty}><Save size={16}/>{saving ? "保存中" : "保存通用设置"}</button>
     </header>
-    {message && <div className="settings-message settings-page-message" role="status">{message}</div>}
+    {message && <output className="settings-message settings-page-message">{message}</output>}
 
-    {dirty && <p className="settings-help" role="status">有未保存的修改。</p>}
+    {dirty && <p className="settings-help"><output>有未保存的修改。</output></p>}
     {restartRequired && <p className="notice">配置已保存，等待重启服务后生效。</p>}
     <nav className="settings-jump" aria-label="设置分区">
-      {[["settings-notifications", "通知与摘要"], ["settings-archive", "筛选与分类"], ["settings-markdown", "输出设置"], ["settings-runtime", "后台服务"]].map(([id, label]) => <button key={id} onClick={() => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" })}>{label}</button>)}
+      {[["settings-notifications", "通知与摘要"], ["settings-archive", "筛选与分类"], ["settings-markdown", "输出设置"], ["settings-runtime", "后台服务"]].map(([id, label]) => <button type="button" key={id} onClick={() => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" })}>{label}</button>)}
     </nav>
     <div className="settings-effective">当前待办摘要：<strong>{form.pending_proxy?.enabled ? `专用代理 · ${form.pending_proxy.model}` : form.summary_model.enabled ? `本地模型 · ${form.summary_model.ollama_model}` : "规则摘要"}</strong>{dirty && <span>（包含未保存修改）</span>}</div>
     <fieldset className="settings-layout" disabled={saving} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
@@ -153,9 +157,9 @@ export function SimpleSettingsView({ initial, onDirtyChange }: {
       </div>
       <div className="settings-sub settings-sub-card"><h3>摘要模型</h3>
         {form.pending_proxy && <details className="provider-config"><summary>配置待办代理</summary><div className="settings-sub-card"><h3>待办专用代理</h3><p>启用后优先发送待办证据到此代理；失败重试耗尽后使用规则兜底。附件解析和来源分类保持本地处理。</p>
-          <Toggle label="授权使用待办代理" checked={form.pending_proxy.enabled} change={enabled => setForm(value => ({ ...value, pending_proxy: { ...value.pending_proxy!, enabled } }))}/>
-          <Field label="代理 API 地址" value={form.pending_proxy.base_url} change={base_url => setForm(value => ({ ...value, pending_proxy: { ...value.pending_proxy!, base_url } }))}/>
-          <Field label="代理模型" value={form.pending_proxy.model} change={model => setForm(value => ({ ...value, pending_proxy: { ...value.pending_proxy!, model } }))}/>
+          <Toggle label="授权使用待办代理" checked={form.pending_proxy.enabled} change={enabled => updateProxy({ enabled })}/>
+          <Field label="代理 API 地址" value={form.pending_proxy.base_url} change={base_url => updateProxy({ base_url })}/>
+          <Field label="代理模型" value={form.pending_proxy.model} change={model => updateProxy({ model })}/>
           <SecretState label="代理密钥（本机环境变量）" configured={!!form.pending_proxy.api_key_configured}/>
         </div></details>}
         <details className="provider-config"><summary>本地模型连接与参数</summary>
@@ -206,13 +210,13 @@ export function SimpleSettingsView({ initial, onDirtyChange }: {
       {!rulePlanActive && <div className="settings-sub settings-sub-card policy-manager"><h3>标题排除关键词</h3>
         <p className="settings-help">命中关键词的已办事项不会进入详情页，也不会下载附件。每行一个关键词。</p>
         <textarea className="settings-textarea" value={titleKeywords} onChange={e => setTitleKeywords(e.target.value)} placeholder="例如：会议通知" />
-        <div className="policy-actions"><button className="button-primary" onClick={() => void saveTitleKeywords()} disabled={saving || !titleKeywords.trim()}><Save size={16}/>保存关键词</button></div>
-        {policyError && <div className="error-banner" role="alert">{policyError}<button onClick={() => void loadPolicies().catch(reason => setPolicyError(`关键词读取失败：${reason instanceof Error ? reason.message : "请重试"}`))}>重新读取</button></div>}
+        <div className="policy-actions"><button type="button" className="button-primary" onClick={() => void saveTitleKeywords()} disabled={saving || !titleKeywords.trim()}><Save size={16}/>保存关键词</button></div>
+        {policyError && <div className="error-banner" role="alert">{policyError}<button type="button" onClick={() => void loadPolicies().catch(reason => setPolicyError(`关键词读取失败：${reason instanceof Error ? reason.message : "请重试"}`))}>重新读取</button></div>}
         <div className="policy-list">
           {policies.map(policy => <div className="policy-row" key={policy.id}>
             {editingId === policy.id ? <input className="policy-edit-input" value={editingPattern} onChange={e => setEditingPattern(e.target.value)} aria-label="编辑标题排除关键词" /> : <span>{policy.pattern}</span>}
             <div className="policy-row-actions">
-              {editingId === policy.id ? <><button className="icon-button policy-save" title="保存修改" onClick={() => void saveEditedTitleKeyword(policy)} disabled={saving || !editingPattern.trim()}><Save size={15}/></button><button className="icon-button" title="取消编辑" onClick={() => { setEditingId(null); setEditingPattern("") }} disabled={saving}><X size={15}/></button></> : <><button className="icon-button" title={`编辑 ${policy.pattern}`} onClick={() => startEditingTitleKeyword(policy)} disabled={saving}><Pencil size={15}/></button><button className="icon-button policy-delete" title={`删除 ${policy.pattern}`} onClick={() => void removeTitleKeyword(policy)} disabled={saving}><Trash2 size={15}/></button></>}
+              {editingId === policy.id ? <><button type="button" className="icon-button policy-save" title="保存修改" onClick={() => void saveEditedTitleKeyword(policy)} disabled={saving || !editingPattern.trim()}><Save size={15}/></button><button type="button" className="icon-button" title="取消编辑" onClick={() => { setEditingId(null); setEditingPattern("") }} disabled={saving}><X size={15}/></button></> : <><button type="button" className="icon-button" title={`编辑 ${policy.pattern}`} onClick={() => startEditingTitleKeyword(policy)} disabled={saving}><Pencil size={15}/></button><button type="button" className="icon-button policy-delete" title={`删除 ${policy.pattern}`} onClick={() => void removeTitleKeyword(policy)} disabled={saving}><Trash2 size={15}/></button></>}
             </div>
           </div>)}
           {!policies.length && !policyError && <span className="settings-help">尚未设置标题排除关键词。</span>}
@@ -248,7 +252,7 @@ export function SimpleSettingsView({ initial, onDirtyChange }: {
     <div id="settings-runtime"><ServiceHealthPanel/></div>
     {commonDirty && <div className="settings-page-footer">
       <span>通用设置有未保存修改；筛选与分类规则请在对应区域单独保存。</span>
-      <button className="button-primary" onClick={() => void save()} disabled={saving}><Save size={16}/>{saving ? "保存中" : "保存设置"}</button>
+      <button type="button" className="button-primary" onClick={() => void save()} disabled={saving}><Save size={16}/>{saving ? "保存中" : "保存设置"}</button>
     </div>}
   </section>
 }

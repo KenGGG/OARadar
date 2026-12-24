@@ -9,6 +9,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.skipif(os.name != 'posix', reason='Exercises the Linux deployment shell environment')
+
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "deploy-local.sh"
 
 
@@ -69,7 +71,7 @@ def test_deploy_runs_tests_as_python_module(tmp_path: Path, monkeypatch: pytest.
     assert "run python -m pytest -q" in log.read_text(encoding="utf-8").splitlines()
 
 
-def test_bootstrap_finishes_before_install_enables_timers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_bootstrap_precedes_install_and_deploy_leaves_restart_to_installer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     project = tmp_path / "project"
     scripts = project / "scripts"
     scripts.mkdir(parents=True)
@@ -101,3 +103,4 @@ def test_bootstrap_finishes_before_install_enables_timers(tmp_path: Path, monkey
     calls = log.read_text(encoding="utf-8").splitlines()
     bootstrap = f"uv run oa schedule bootstrap --config {config}"
     assert calls.index(bootstrap) < calls.index("installer")
+    assert not any(call.startswith("systemctl --user restart") for call in calls)

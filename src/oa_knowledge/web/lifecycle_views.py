@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-import sqlite3
+from contextlib import nullcontext
 from urllib.request import urlopen
 
 from sqlalchemy import case, func, select
@@ -11,10 +11,10 @@ from sqlalchemy.orm import Session
 
 from oa_knowledge.archive_paths import count_original_files, original_file_names
 from oa_knowledge.config import Settings
-from oa_knowledge.db.engine import create_db_engine
+from oa_knowledge.db.engine import managed_engine, create_db_engine, managed_session
 from oa_knowledge.db.models import (
-    ArchivedFile, ArchiveMember, ArchivePackage, ContentObject, ItemOccurrence, ItemSnapshot,
-    KnowledgeDocument, LogicalItem, NotificationDelivery, OAItem, OAItemDocumentRelation, OperationJob, ParseArtifact,
+    ArchivedFile, ArchiveMember, ArchivePackage, ItemOccurrence, ItemSnapshot,
+    KnowledgeDocument, LogicalItem, NotificationDelivery, OAItem, OperationJob, ParseArtifact,
     SourceAttachment, SourceReference, OperationEvent, OAManifestItem, PipelineTask, ResourceLease, SummaryVersion,
 )
 
@@ -27,10 +27,16 @@ def processing_center(settings: Settings) -> dict:
     engine = create_db_engine(settings.database_path)
     try:
         with Session(engine) as session:
-            queues = {}
-            for name in ("realtime_pending", "realtime_done", "historical_done_backfill"):
-                queues[name] = {status: _counts(session, PipelineTask, PipelineTask.queue_name == name, PipelineTask.status == status)
-                                for status in ("queued", "running", "completed", "failed")}
+            statuses = ("queued", "running", "completed", "failed")
+            queues = {
+                name: dict.fromkeys(statuses, 0)
+                for name in ("realtime_pending", "realtime_done", "historical_done_backfill")
+            }
+            counts = select(PipelineTask.queue_name, PipelineTask.status, func.count()).where(
+                PipelineTask.queue_name.in_(tuple(queues)), PipelineTask.status.in_(statuses)
+            ).group_by(PipelineTask.queue_name, PipelineTask.status)
+            for name, status, count in session.execute(counts):
+                queues[name][status] = count
             control = session.scalar(select(PipelineTask.status).where(PipelineTask.idempotency_key == "__historical_control__"))
             task_order = case(
                 (PipelineTask.status == "running", 0), (PipelineTask.status == "failed", 1),
@@ -117,9 +123,8 @@ def pending_list(settings: Settings) -> dict:
         engine.dispose()
 
 
-def pending_detail(settings: Settings, occurrence_id: int) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
+def pending_detail(settings: Settings, occurrence_id: int, *, engine=None) -> dict:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             row = session.get(ItemOccurrence, occurrence_id)
             if row is None or row.channel != "pending":
@@ -172,8 +177,6 @@ def pending_detail(settings: Settings, occurrence_id: int) -> dict:
                 "ollama_summary": json.loads(summary.structured_json) if summary else None,
                 "ollama_summary_status": summary.status if summary else "pending",
             }
-    finally:
-        engine.dispose()
 
 
 def done_list(
@@ -182,65 +185,64 @@ def done_list(
     page: int = 1,
     page_size: int = 100,
     query: str | None = None,
+    session: Session | None = None,
 ) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
-        with Session(engine) as session:
-            statement = select(OAManifestItem)
-            if query:
-                pattern = f"%{query.strip()}%"
-                statement = statement.where(
-                    OAManifestItem.title.ilike(pattern) | OAManifestItem.sender.ilike(pattern)
-                )
-            total = session.scalar(select(func.count()).select_from(statement.subquery())) or 0
-            oa_done_total = _counts(session, OAManifestItem)
-            downloaded_items = session.scalar(
-                select(func.count(func.distinct(OAManifestItem.id))).select_from(OAManifestItem)
-                .join(OAItem, OAItem.oa_item_key == OAManifestItem.oa_item_key)
-                .where(OAManifestItem.processing_status == "downloaded")
-            ) or 0
-            archive_paths = session.execute(
-                select(OAManifestItem.archive_relpath, OAItem.archive_relpath)
-                .join(OAItem, OAItem.oa_item_key == OAManifestItem.oa_item_key, isouter=True)
-            ).all()
-            verified_attachments = sum(
-                count_original_files(settings.data_root, archive_path)
-                for archive_path in {manifest_path or item_path for manifest_path, item_path in archive_paths}
-                if archive_path
+    with (nullcontext(session) if session is not None else managed_session(settings)) as session:
+        statement = select(OAManifestItem)
+        if query:
+            pattern = f"%{query.strip()}%"
+            statement = statement.where(
+                OAManifestItem.title.ilike(pattern) | OAManifestItem.sender.ilike(pattern)
             )
-            rows = session.scalars(statement.order_by(
-                OAManifestItem.list_page, OAManifestItem.list_ordinal, OAManifestItem.id,
-            ).offset((page - 1) * page_size).limit(page_size)).all()
-            items = []
-            for row in rows:
-                archived = session.scalar(select(OAItem).where(OAItem.oa_item_key == row.oa_item_key))
-                archive_relpath = row.archive_relpath or (archived.archive_relpath if archived else None)
-                items.append({
-                    "id": row.id, "item_id": row.workitem_id_text, "title": row.title, "sender": row.sender,
-                    "initiated_at": row.initiated_at.isoformat() if row.initiated_at else None,
-                    "completed_at": row.completed_at.isoformat() if row.completed_at else None,
-                    "completed_at_text": row.completed_at_text,
-                    "pipeline_status": row.processing_status,
-                    "archive_relpath": archive_relpath,
-                    "file_count": count_original_files(
-                        settings.data_root, archive_relpath,
-                    ) if archive_relpath else None,
-                    "attachment_names": original_file_names(settings.data_root, archive_relpath),
-                })
-            return {
-                "items": items,
-                "total": total,
-                "page": page,
-                "page_size": page_size,
-                "metrics": {
-                    "oa_done_total": oa_done_total,
-                    "downloaded_items": downloaded_items,
-                    "verified_attachments": verified_attachments,
-                },
-                "lifecycle_pilot_status": "validated" if oa_done_total else "waiting_for_user_completion",
-            }
-    finally:
-        engine.dispose()
+        total = session.scalar(select(func.count()).select_from(statement.subquery())) or 0
+        oa_done_total = _counts(session, OAManifestItem)
+        downloaded_items = session.scalar(
+            select(func.count(func.distinct(OAManifestItem.id))).select_from(OAManifestItem)
+            .join(OAItem, OAItem.oa_item_key == OAManifestItem.oa_item_key)
+            .where(OAManifestItem.processing_status == "downloaded")
+        ) or 0
+        archive_paths = session.execute(
+            select(OAManifestItem.archive_relpath, OAItem.archive_relpath)
+            .join(OAItem, OAItem.oa_item_key == OAManifestItem.oa_item_key, isouter=True)
+        ).all()
+        verified_attachments = sum(
+            count_original_files(settings.data_root, archive_path)
+            for archive_path in {manifest_path or item_path for manifest_path, item_path in archive_paths}
+            if archive_path
+        )
+        page_statement = statement.add_columns(OAItem.archive_relpath).outerjoin(
+            OAItem, OAItem.oa_item_key == OAManifestItem.oa_item_key
+        )
+        rows = session.execute(page_statement.order_by(
+            OAManifestItem.list_page, OAManifestItem.list_ordinal, OAManifestItem.id,
+        ).offset((page - 1) * page_size).limit(page_size)).all()
+        items = []
+        for row, archived_path in rows:
+            archive_relpath = row.archive_relpath or archived_path
+            items.append({
+                "id": row.id, "item_id": row.workitem_id_text, "title": row.title, "sender": row.sender,
+                "initiated_at": row.initiated_at.isoformat() if row.initiated_at else None,
+                "completed_at": row.completed_at.isoformat() if row.completed_at else None,
+                "completed_at_text": row.completed_at_text,
+                "pipeline_status": row.processing_status,
+                "archive_relpath": archive_relpath,
+                "file_count": count_original_files(
+                    settings.data_root, archive_relpath,
+                ) if archive_relpath else None,
+                "attachment_names": original_file_names(settings.data_root, archive_relpath),
+            })
+        return {
+            "items": items,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "metrics": {
+                "oa_done_total": oa_done_total,
+                "downloaded_items": downloaded_items,
+                "verified_attachments": verified_attachments,
+            },
+            "lifecycle_pilot_status": "validated" if oa_done_total else "waiting_for_user_completion",
+        }
 
 
 def knowledge_list(settings: Settings) -> dict:

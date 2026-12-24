@@ -64,6 +64,46 @@ def _seed(tmp_path: Path):
     return settings, engine, source_id, artifact_path
 
 
+def test_publish_uses_verified_bytes_if_product_changes_during_delivery(tmp_path, monkeypatch):
+    settings, engine, source_id, product = _seed(tmp_path)
+    original_read = Path.read_bytes
+
+    def replace_after_read(path):
+        result = original_read(path)
+        if path == product:
+            path.write_text("unverified replacement", encoding="utf-8")
+        return result
+
+    monkeypatch.setattr(Path, "read_bytes", replace_after_read)
+    try:
+        with Session(engine) as session:
+            record = publish_active_artifact(session, settings, source_id)
+            published = (settings.workspace_root / record.markdown_relpath).read_text(encoding="utf-8")
+            assert "这是唯一的来源内容" in published
+            assert "unverified replacement" not in published
+            assert product.read_text(encoding="utf-8") == "unverified replacement"
+    finally:
+        engine.dispose()
+
+
+def test_engine_specific_publication_rechecks_product_before_reuse(tmp_path: Path):
+    from oa_knowledge.markdown_export.service import convert_file_id
+
+    settings, engine, source_id, product = _seed(tmp_path)
+    try:
+        with Session(engine) as session:
+            with pytest.raises(ValueError, match="engine mismatch"):
+                convert_file_id(session, settings, source_id, engine="different")
+            assert session.query(MarkdownExport).count() == 0
+            assert convert_file_id(session, settings, source_id, engine="synthetic").success == 1
+            session.commit()
+            product.write_text("changed after publication", encoding="utf-8")
+            with pytest.raises(ValueError, match="product hash mismatch"):
+                convert_file_id(session, settings, source_id, engine="synthetic")
+    finally:
+        engine.dispose()
+
+
 def test_screening_exclusion_blocks_conversion_and_publication(tmp_path: Path):
     from oa_knowledge.db.models import OAManifestItem
     from oa_knowledge.markdown_export.service import convert_file_id

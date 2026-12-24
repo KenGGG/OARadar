@@ -29,6 +29,29 @@ def test_department_title_order_requires_a_matching_header_and_existing_rule():
     assert not _department_brief(rules, '工作简报-业务一部', ['业务二部工作简报'])
     assert not _department_brief(rules, '工作简报-业务九部', ['业务二部工作简报'])
     assert not _department_brief(rules, '工作简报-业务一部', ['参考模板\n业务一部工作简报'])
+    title = '工作简报-公共服务中心20990304'
+    body = ['公共服务中心工作简报']
+    assert not _department_brief(rules, title, body)
+    spec = specification()
+    spec['classification']['self_workflow_title_patterns'].append('^公共服务中心工作简报$')
+    assert _department_brief(ArchiveRules(spec), title, body)
+    assert not _department_brief(ArchiveRules(spec), title, ['其他中心工作简报'])
+
+
+def test_library_does_not_assign_a_mixed_long_report_to_self(tmp_path):
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from oa_knowledge.db.models import OAManifestItem
+    from oa_knowledge.source_library import classify_library_item
+    from test_source_library import setup_case
+
+    title = '年度自查情况清单-合成租赁'
+    body = '| 企业名称：合成租赁 |\n\n| 单位 | 内容 |\n' + '| 合成租赁 | 一 |\n' * 201 + '| 合成集团 | 二 |'
+    settings, engine = setup_case(tmp_path, title, body)
+    with Session(engine) as db:
+        result = classify_library_item(db, settings, db.scalar(select(OAManifestItem)))
+        assert result['archive_category_id'] != 'SELF'
+        assert result['classification_source'] != 'self_reporting_form'
 
 
 @pytest.mark.parametrize('suffix', ['1228', '230308V1', '20261105_V2', 'V1'])
@@ -53,6 +76,10 @@ def test_title_and_explicit_filled_unit_establish_own_report(body):
 @pytest.mark.parametrize('title,body', [
     ('年度自查情况清单-合成租赁', '| 单位 | 内容 |\n| 合成租赁 | 一 |\n| 合成集团 | 二 |'),
     ('年度自查情况清单-合成租赁', '| 填报企业： | NaN |\n| 1 | 合成租赁 |'),
+    ('年度自查情况清单-合成租赁', '| 填报企业：合成租赁 | 填报企业：合成集团 |'),
+    ('年度自查情况清单-合成租赁', '| 收件单位：合成租赁 |'),
+    ('年度自查情况清单-合成租赁', '| 填报企业：合成租赁 |\n\n| 单位 | 内容 |\n| 合成集团 | 一 |'),
+    ('年度自查情况清单-合成租赁', '| 单位 | 内容 |\n' + '| 合成租赁 | 一 |\n' * 201 + '| 合成集团 | 二 |'),
     ('年度自查情况清单-合成租赁', '参考模板\n| 企业名称：合成租赁 |'),
     ('年度自查情况清单-合成集团', '| 企业名称：合成租赁 |'),
     ('【文件传阅】年度自查情况清单-合成租赁', '| 企业名称：合成租赁 |'),

@@ -59,7 +59,7 @@ def setup_source(tmp_path: Path):
     text = "示例集团文件\n示例发〔2026〕1号\n关于合成测试的通知"
     path = settings.parse_work_root / "synthetic" / "synthetic.md"
     path.parent.mkdir(parents=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
     original = settings.data_root / "originals/2026/08/2026-08-15_合成测试通知/source.docx"
     original.parent.mkdir(parents=True)
     original.write_bytes(b"source")
@@ -184,7 +184,7 @@ def test_exact_content_is_globally_deduplicated_across_oa_packages(monkeypatch, 
         second_original.write_bytes(b"source")
         artifact_path = settings.cache_root / "work/synthetic/synthetic.md"
         artifact_path.parent.mkdir(parents=True, exist_ok=True)
-        artifact_path.write_text("示例集团文件\n示例发〔2026〕1号\n关于合成测试的通知", encoding="utf-8")
+        artifact_path.write_text("示例集团文件\n示例发〔2026〕1号\n关于合成测试的通知", encoding="utf-8", newline="\n")
         publish_active_artifact(session, settings, second_file.id)
         first = session.get(OAItem, 1); assert first is not None; first.title = "事项甲"
         session.commit()

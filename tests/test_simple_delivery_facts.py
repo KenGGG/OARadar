@@ -163,6 +163,15 @@ def test_active_download_repair_overrides_stale_manifest_failure(session, config
     assert archive["pending"] == 1
 
 
+def test_scanned_word_layout_review_is_visible_in_attachment_details(session):
+    item, _ = _item(session)
+    file = _file(session, item)
+    session.add(ParseJob(file_id=file.id, engine="synthetic", engine_version="v1",
+                         config_hash="synthetic", status="skipped", error_code="word_scan_layout_requires_review"))
+    session.flush()
+    assert delivery_facts(session, item)["attachment_status"][file.id] == "扫描版 Word 需人工复核版式"
+
+
 def test_terminal_markdown_failure_and_excluded_stale_task(session):
     _, failed = _item(session, key="synthetic-failed", processing_status="downloaded")
     _pipeline_task(session, failed.oa_item_key, "markdown_delivery", "parse", "failed", recoverable=False)
@@ -383,6 +392,17 @@ def test_successful_current_export_supersedes_an_old_failed_parse(session):
     assert delivery_facts(session, item)["status"] == "complete"
 
 
+def test_current_parser_supersedes_failed_legacy_task_for_same_attachment(session):
+    item, _ = _item(session)
+    file = _file(session, item)
+    session.add(MarkdownTask(source_file_id=file.id, schema_version="v1", status="failed"))
+    session.add(ParseJob(file_id=file.id, engine="synthetic", engine_version="1", config_hash="new", status="running"))
+    session.flush()
+    facts = delivery_facts(session, item)
+    assert facts["failed"] == 0
+    assert facts["attachment_status"][file.id] == "转换中"
+
+
 def test_skipped_parse_is_partial_even_when_index_is_successful(session):
     item, _ = _item(session)
     file = _file(session, item)
@@ -411,3 +431,70 @@ def test_unconfirmed_empty_inventory_needs_review_even_with_index(session):
     summary = _done_summary(session, {})
     assert summary["archive_complete"] == 0
     assert summary["download_issue_items"] == 1
+
+def test_materialized_delivery_matches_facts_and_invalidates_on_change(config_file):
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+    from oa_knowledge.config import load_settings
+    from oa_knowledge.db.engine import create_db_engine
+    from oa_knowledge.db.migrate import upgrade_database
+    from oa_knowledge.db.models import ItemDeliveryProjection
+    from oa_knowledge.web.delivery_facts import delivery_facts_map, refresh_missing_delivery_facts
+    from test_workflow_console import seed_done
+
+    settings = load_settings(config_file)
+    upgrade_database(settings.database_path)
+    engine = create_db_engine(settings.database_path)
+    try:
+        with Session(engine) as session:
+            item, manifest, _, _ = seed_done(session)
+            before = delivery_facts_map(session, [item])
+            assert refresh_missing_delivery_facts(session, limit=1) == 1
+            assert refresh_missing_delivery_facts(session, limit=1) == 0
+            session.commit()
+            assert session.scalar(select(ItemDeliveryProjection.status)) == before[item.id]["status"]
+            assert delivery_facts_map(session, [item]) == before
+            manifest.processing_status = "depth_limit_reached"
+            session.flush()
+            assert session.scalar(select(ItemDeliveryProjection.status)) is None
+            assert delivery_facts_map(session, [item])[item.id]["status"] == "needs_review"
+            assert refresh_missing_delivery_facts(session) == 1
+            assert session.scalar(select(ItemDeliveryProjection.status)) == "needs_review"
+            session.rollback()
+            assert delivery_facts_map(session, [item]) == before
+    finally:
+        engine.dispose()
+
+
+def test_current_parse_and_delivery_supersede_historical_failures(session):
+    item, manifest = _item(session)
+    source = _file(session, item)
+    for engine, status in (("old", "failed"), ("new", "running")):
+        session.add(ParseJob(file_id=source.id, engine=engine, engine_version="1", config_hash=engine, status=status))
+        session.flush()
+    facts = delivery_facts(session, item)
+    assert facts["failed"] == 0 and facts["attachment_status"][source.id] == "转换中"
+    _export(session, item, source)
+    _export(session, item)
+    _pipeline_task(session, item.oa_item_key, "markdown_delivery", "parse", "failed")
+    assert _done_simple_status_map(session)[manifest.id][0] == "completed"
+
+
+def test_excluded_attachments_do_not_distort_delivery_totals(session, config_file):
+    item, _ = _item(session, "included")
+    excluded, _ = _item(session, "excluded", "skipped")
+    _export(session, item, _file(session, item))
+    _export(session, item)
+    _export(session, excluded, _file(session, excluded), status="failed")
+    summary = _workflow_summaries(session, load_settings(config_file), {})["markdown"]
+    assert summary["eligible"] == summary["complete"] == 1
+    assert summary["expected_files"] == summary["successful_files"] == 1
+    assert summary["failed_files"] == 0 and summary["status"] == "completed"
+
+
+def test_summary_distinguishes_running_task_from_queued(session):
+    for key, task_status in (("active", "running"), ("next", "local_queued")):
+        item, _ = _item(session, key)
+        _pipeline_task(session, item.oa_item_key, "markdown_delivery", "parse", task_status)
+    summary = _done_summary(session, {})
+    assert summary["running_items"] == summary["queued_items"] == 1

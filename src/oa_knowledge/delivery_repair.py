@@ -4,6 +4,8 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
+from uuid import uuid4
 
 from sqlalchemy import select, or_
 from sqlalchemy.orm import Session
@@ -15,21 +17,27 @@ from oa_knowledge.pipeline import ParsePipeline
 from oa_knowledge.runtime_paths import resolve_original_path, resolve_cache_path
 from oa_knowledge.source_markdown.service import _active_artifact, publish_active_artifact, published_images_present
 from oa_knowledge.source_roles import MARKDOWN_SOURCE_ROLES
-from oa_knowledge.web.delivery_facts import delivery_facts_map
+from oa_knowledge.delivery_facts import delivery_facts_map
+from oa_knowledge.delivery_integrity import delivery_integrity
+from oa_knowledge.web.markdown_paths import resolve_markdown_export_path
 
 
 def repair_local_delivery(settings, engine):
-    root = settings.runtime_root / 'delivery-repair-20261031'
-    root.mkdir(parents=True, exist_ok=True)
+    root = settings.runtime_root / "delivery-repairs" / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid4().hex)
+    root.mkdir(parents=True, exist_ok=False)
     backup = root / 'before.db'
-    if not backup.exists():
-        with sqlite3.connect(settings.database_path) as source, sqlite3.connect(backup) as target:
-            source.backup(target)
+    with closing(sqlite3.connect(settings.database_path.as_uri() + "?mode=ro", uri=True)) as source, closing(sqlite3.connect(backup)) as target:
+        source.backup(target)
+        if target.execute("PRAGMA quick_check").fetchall() != [("ok",)] or target.execute("PRAGMA foreign_key_check").fetchone():
+            raise RuntimeError("Delivery repair backup did not pass verification")
+    _, issues = delivery_integrity(settings, engine)
     counts = Counter()
     pipeline = ParsePipeline(settings, engine)
     with Session(engine) as db:
         facts = delivery_facts_map(db)
-        ids = [key for key, value in facts.items() if value['status'] in {'partial', 'pending', 'needs_review', 'failed'}]
+        ids = {key for key, value in facts.items() if value['status'] in {'partial', 'pending', 'needs_review', 'failed'}}
+        if issues:
+            ids.update(db.scalars(select(ArchivedFile.oa_item_id).where(ArchivedFile.id.in_(list(issues)))))
         item_keys = dict(db.execute(select(OAItem.id, OAItem.oa_item_key)).all())
         ready_keys = set(db.scalars(select(OAManifestItem.oa_item_key).where(
             OAManifestItem.processing_status.in_(['downloaded', 'no_attachment']),
@@ -48,10 +56,24 @@ def repair_local_delivery(settings, engine):
                 continue
             exported = db.scalar(select(MarkdownExport).where(MarkdownExport.source_file_id == source.id,
                 MarkdownExport.status != 'retired').order_by(MarkdownExport.updated_at.desc(), MarkdownExport.id.desc()))
+            if issues.get(source.id) in {"unreadable", "source_mismatch", "mismatch"}:
+                counts["manual_review"] += 1
+                continue
             if exported and exported.status == 'success' and exported.source_sha256 == source.sha256:
-                target = settings.workspace_root / exported.markdown_relpath
-                if (target.is_file() and sha256_file(target) == exported.markdown_sha256
+                target = resolve_markdown_export_path(settings, exported.markdown_relpath)
+                digest = sha256_file(target) if target.is_file() else None
+                if digest is not None and digest != exported.markdown_sha256:
+                    counts["manual_review"] += 1
+                    continue
+                if (digest is not None and digest == exported.markdown_sha256
                         and published_images_present(target, target.read_text(encoding="utf8"))):
+                    if issues.get(source.id) == "unindexed":
+                        from oa_knowledge.web.knowledge_search import upsert_markdown_search_index
+                        from oa_knowledge.title_screening import assert_attachment_eligible
+                        assert_attachment_eligible(db, db.get(OAItem, source.oa_item_id))
+                        if upsert_markdown_search_index(db, settings, exported.id, exported.markdown_relpath):
+                            db.commit()
+                            counts["reindexed"] += 1
                     continue
             artifact = _active_artifact(db, source)
             if artifact:

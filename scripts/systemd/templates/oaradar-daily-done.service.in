@@ -1,0 +1,19 @@
+[Unit]
+Description=OARadar daily Done synchronization controller
+After=oaradar-worker.service oaradar-markdown-worker.service
+Wants=oaradar-worker.service oaradar-markdown-worker.service
+
+[Service]
+Type=simple
+WorkingDirectory={{PROJECT_ROOT}}
+Environment="PATH={{LIBREOFFICE_BIN}}:{{PROJECT_ROOT}}/.venv/bin:{{UV_BIN_DIR}}:/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile={{ENV_FILE}}
+ExecStart={{UV_BIN}} run oa daily-done --watch --managed-workers --config {{CONFIG_PATH}}
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

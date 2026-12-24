@@ -10,40 +10,36 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import os
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import yaml
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from oa_knowledge.archive_paths import count_original_files, original_file_names
 from oa_knowledge.config import Settings, load_settings, validate_feishu_runtime_config
-from oa_knowledge.db.engine import create_db_engine
+from oa_knowledge.db.engine import managed_engine, create_db_engine, managed_session
 from oa_knowledge.db.models import (
-    ArchivedFile, ContentObject, ItemOccurrence, KnowledgeDocument, LogicalItem,
-    MarkdownExport, NotificationDelivery, OAItem, OAManifestItem, ParseArtifact,
-    PipelineTask, SourceAttachment, SummaryVersion, SummaryJob,
+    ArchivedFile, ItemOccurrence, MarkdownExport, NotificationDelivery, OAItem, OAManifestItem, ParseArtifact,
+    PipelineTask, SummaryVersion, SummaryJob,
 )
 from oa_knowledge.notifications.feishu_service import retry_pending_summary_delivery
 from oa_knowledge.pending_cleanup import delivery_for_occurrence, perform_cleanup, cleanup_eligibility
-from oa_knowledge.markdown_queue import enqueue_file
 from oa_knowledge.web.lifecycle_views import (
-    done_list as lifecycle_done_list,
-    knowledge_list as lifecycle_knowledge_list,
     pending_detail as lifecycle_pending_detail,
-    pending_list as lifecycle_pending_list,
 )
 from oa_knowledge.web.provider_settings import provider_settings_view
-from oa_knowledge.web.delivery_facts import delivery_facts
+from oa_knowledge.delivery_facts import delivery_facts_map, done_overview_facts
 from oa_knowledge.web.simple_status import (
-    _classify_done_item,
+    _done_state,
     _done_simple_status_map,
     _latest_done_task_facts,
-    _SIMPLE_DONE_LABELS,
 )
-from oa_knowledge.web.status import dashboard_status, maintenance_status, retry_manifest_failed_items
+from oa_knowledge.web.status import dashboard_status, oa_activity_card
 
 # ---------------------------------------------------------------------------
 # Status localization (§11). Raw internal codes -> operator-facing Chinese.
@@ -88,70 +84,6 @@ def _counts(session: Session, model, *conditions) -> int:
     return session.scalar(select(func.count()).select_from(model).where(*conditions)) or 0
 
 
-def _delivery_status(session: Session, occurrence: ItemOccurrence) -> str | None:
-    if occurrence.logical_item_id is None:
-        return None
-    delivery = session.scalar(select(NotificationDelivery).where(
-        NotificationDelivery.logical_item_id == occurrence.logical_item_id,
-        NotificationDelivery.channel == "feishu",
-        NotificationDelivery.notification_type == "pending_summary",
-    ).order_by(NotificationDelivery.id.desc()).limit(1))
-    return delivery.status if delivery else None
-
-
-_OA_JOB_ACTIVITY = {
-    "online_audit": "正在逐项核验已办",
-    "scheduled_bootstrap": "正在执行初始化扫描",
-    "scheduled_hourly": "正在扫描待办与新增已办",
-    "scheduled_nightly": "正在执行夜间归档检查",
-    "full_manifest": "正在同步 OA 已办清单",
-    "full_manifest_retry": "正在重试已办清单同步",
-    "done_incremental": "正在增量检查已办",
-    "archive_batch": "正在下载并归档已办",
-    "backfill_campaign": "正在补齐历史已办",
-    "verified_archive_migration": "正在迁移已核验历史原件",
-}
-
-
-def _oa_activity(base: dict, schedule: dict) -> dict:
-    """Return a privacy-safe live OA activity card without titles or credentials."""
-    runtime = base.get("worker_runtime") or {}
-    if runtime.get("status") == "logging_in":
-        return {
-            "status": "logging_in", "label": "正在登录 OA",
-            "detail": runtime.get("activity") or "正在验证 OA 登录",
-            "heartbeat_at": runtime.get("heartbeat_at"), "progress_current": None,
-            "progress_total": None,
-        }
-    if runtime.get("status") == "idle":
-        return {
-            "status": "disconnected", "label": "OA 已退出",
-            "detail": runtime.get("activity") or "当前未登录 OA，等待下次定时任务",
-            "heartbeat_at": runtime.get("heartbeat_at"), "progress_current": None,
-            "progress_total": None,
-        }
-    worker = base.get("worker") or {}
-    activity = runtime.get("activity") or _OA_JOB_ACTIVITY.get(worker.get("type"))
-    if activity:
-        return {
-            "status": "working", "label": "正在处理 OA 工作",
-            "detail": activity, "heartbeat_at": runtime.get("heartbeat_at") or worker.get("heartbeat_at"),
-            "progress_current": worker.get("progress_current"), "progress_total": worker.get("progress_total"),
-        }
-    login = schedule.get("oa_login") or {}
-    if login.get("status") == "authenticated":
-        return {
-            "status": "authenticated", "label": "OA 登录已验证",
-            "detail": "当前没有 OA 任务，等待下次定时检查", "heartbeat_at": login.get("checked_at"),
-            "progress_current": None, "progress_total": None,
-        }
-    return {
-        "status": "unknown", "label": "OA 登录状态尚未确认",
-        "detail": "Worker 正在等待任务或下一次定时检查", "heartbeat_at": runtime.get("heartbeat_at"),
-        "progress_current": None, "progress_total": None,
-    }
-
-
 def _summary_status(session: Session, occurrence: ItemOccurrence) -> str:
     version = session.scalar(select(SummaryVersion).where(
         SummaryVersion.logical_item_id == occurrence.logical_item_id,
@@ -161,6 +93,10 @@ def _summary_status(session: Session, occurrence: ItemOccurrence) -> str:
         SummaryJob.logical_item_id == occurrence.logical_item_id,
         SummaryJob.summary_kind == "pending",
     ).order_by(SummaryJob.id.desc()).limit(1))
+    return _summary_result(version, job)
+
+
+def _summary_result(version, job) -> str:
     if job and (version is None or job.snapshot_id == version.snapshot_id and job.status == "failed"):
         return job.status
     return version.status if version else "pending"
@@ -170,27 +106,32 @@ def _summary_status(session: Session, occurrence: ItemOccurrence) -> str:
 # Dashboard / overview (§4)
 # ---------------------------------------------------------------------------
 
-def build_dashboard(settings: Settings) -> dict:
+def build_dashboard(settings: Settings, *, engine=None) -> dict:
     from oa_knowledge.web.schedule_views import schedule_status
 
-    engine = create_db_engine(settings.database_path)
-    try:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
-            base = dashboard_status(settings)
-            schedule = schedule_status(settings)
+            base = dashboard_status(settings, session=session)
+            schedule = schedule_status(settings, session=session)
             feishu_state = validate_feishu_runtime_config(settings)
 
-            pending = session.scalars(select(ItemOccurrence).where(
+            latest_delivery = select(NotificationDelivery.id).where(
+                NotificationDelivery.logical_item_id == ItemOccurrence.logical_item_id,
+                NotificationDelivery.channel == "feishu",
+                NotificationDelivery.notification_type == "pending_summary",
+            ).order_by(NotificationDelivery.id.desc()).limit(1).correlate(ItemOccurrence).scalar_subquery()
+            feishu_sent, feishu_failed, cleanup_failed, awaiting_cleanup = session.execute(select(
+                func.count().filter(NotificationDelivery.status == "sent"),
+                func.count().filter(NotificationDelivery.status.in_(("failed", "rejected", "misconfigured"))),
+                func.count().filter(ItemOccurrence.cleanup_status == "cleanup_failed"),
+                func.count().filter(or_(ItemOccurrence.cleanup_status.is_(None),
+                                        ItemOccurrence.cleanup_status.in_(("not_eligible", "pending_cleanup")))),
+            ).select_from(ItemOccurrence).outerjoin(NotificationDelivery, NotificationDelivery.id == latest_delivery).where(
                 ItemOccurrence.channel == "pending",
                 ItemOccurrence.occurrence_status == "active",
-            )).all()
-            statuses = [_delivery_status(session, o) for o in pending]
-            feishu_sent = sum(1 for s in statuses if s == "sent")
-            feishu_failed = sum(1 for s in statuses if s in {"failed", "rejected", "misconfigured"})
-            cleanup_failed = sum(1 for o in pending if o.cleanup_status == "cleanup_failed")
+            )).one()
 
-            done = lifecycle_done_list(settings, page=1, page_size=1)
-            metrics = done.get("metrics", {})
+            metrics = _done_list_metrics(settings, session)
             download_failed = _counts(session, OAManifestItem, OAManifestItem.processing_status == "download_failed")
 
             total = _counts(session, MarkdownExport)
@@ -218,7 +159,7 @@ def build_dashboard(settings: Settings) -> dict:
                     "next_scan_at": next_scan,
                     "feishu_success": feishu_sent,
                     "feishu_failed": feishu_failed,
-                    "awaiting_cleanup": sum(1 for o in pending if o.cleanup_status in {None, "not_eligible", "pending_cleanup"}),
+                    "awaiting_cleanup": awaiting_cleanup,
                     "cleanup_failed": cleanup_failed,
                 },
                 "done_archive": {
@@ -238,11 +179,9 @@ def build_dashboard(settings: Settings) -> dict:
                     "source_dir_exists": settings.markdown_root.exists(),
                     "source_dir_writable": os.access(settings.markdown_root, os.W_OK),
                 },
-                "oa_activity": _oa_activity(base, schedule),
+                "oa_activity": oa_activity_card(base, schedule),
                 "needs_attention": attention,
             }
-    finally:
-        engine.dispose()
 
 
 def _attention_list(
@@ -281,61 +220,78 @@ _PENDING_FILTERS: dict[str, set[str]] = {
 }
 
 
-def pending_notifications_list(settings: Settings, filter_kind: str | None = None, *, page: int = 1, page_size: int = 50, query: str | None = None) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
-        with Session(engine) as session:
-            stmt = select(ItemOccurrence).where(ItemOccurrence.channel == "pending")
-            if filter_kind in {"processing", "summary_failed", "feishu_failed", "awaiting_cleanup", "cleanup_failed"}:
-                stmt = stmt.where(ItemOccurrence.occurrence_status == "active")
-            elif filter_kind == "recent_success":
-                stmt = stmt.where(ItemOccurrence.occurrence_status == "cleaned")
-            if query:
-                pattern = f"%{query.strip()}%"
-                stmt = stmt.where(ItemOccurrence.title.ilike(pattern) | ItemOccurrence.sender.ilike(pattern) | ItemOccurrence.current_node.ilike(pattern))
-            rows = session.scalars(stmt.order_by(ItemOccurrence.received_at.desc(), ItemOccurrence.id)).all()
-            items = []
-            for row in rows:
-                delivery = _delivery_status(session, row)
-                cleaned = row.cleanup_status == "cleaned" or row.occurrence_status == "cleaned"
-                items.append({
-                    "id": row.id,
-                    "logical_item_id": row.logical_item_id,
-                    "occurrence_key": row.occurrence_key,
-                    "title": None if cleaned else row.title,
-                    "sender": None if cleaned else row.sender,
-                    "current_node": None if cleaned else row.current_node,
-                    "received_at": row.received_at.isoformat() if row.received_at else None,
-                    "last_seen_at": row.last_seen_at.isoformat() if row.last_seen_at else None,
-                    "summary_status": _summary_status(session, row),
-                    "feishu_status": delivery or "pending",
-                    "cleanup_status": row.cleanup_status or "not_eligible",
-                    "occurrence_status": row.occurrence_status,
-                    "cleaned_at": row.cleaned_at.isoformat() if row.cleaned_at else None,
-                    "notify_fingerprint": row.notify_fingerprint,
-                    "allow_renotify": row.allow_renotify,
-                })
-            predicates = {
-                "processing": lambda it: it["occurrence_status"] == "active" and it["feishu_status"] not in {"sent", "failed", "unknown", "unknown_outcome"},
-                "summary_failed": lambda it: it["summary_status"] == "failed",
-                "feishu_failed": lambda it: it["feishu_status"] in {"failed", "rejected", "misconfigured"},
-                "feishu_unknown": lambda it: it["feishu_status"] in {"unknown", "unknown_outcome"},
-                "awaiting_cleanup": lambda it: it["feishu_status"] == "sent" and it["cleanup_status"] not in {"cleaned", "cleaning"},
-                "cleanup_failed": lambda it: it["cleanup_status"] == "cleanup_failed",
-                "recent_success": lambda it: it["cleanup_status"] == "cleaned",
-            }
-            if filter_kind in predicates:
-                items = [it for it in items if predicates[filter_kind](it)]
-            total = len(items)
-            return {"items": items[(page - 1) * page_size:page * page_size], "total": total, "page": page, "page_size": page_size}
-    finally:
-        engine.dispose()
+def pending_notifications_list(settings: Settings, filter_kind: str | None = None, *, page: int = 1, page_size: int = 50, query: str | None = None, engine=None) -> dict:
+    with managed_session(settings, engine) as session:
+        stmt = select(ItemOccurrence).where(ItemOccurrence.channel == "pending")
+        if filter_kind in {"processing", "summary_failed", "feishu_failed", "awaiting_cleanup", "cleanup_failed"}:
+            stmt = stmt.where(ItemOccurrence.occurrence_status == "active")
+        elif filter_kind == "recent_success":
+            stmt = stmt.where(ItemOccurrence.occurrence_status == "cleaned")
+        if query:
+            pattern = f"%{query.strip()}%"
+            stmt = stmt.where(ItemOccurrence.title.ilike(pattern) | ItemOccurrence.sender.ilike(pattern) | ItemOccurrence.current_node.ilike(pattern))
+        delivery_status = select(NotificationDelivery.status).where(
+            NotificationDelivery.logical_item_id == ItemOccurrence.logical_item_id,
+            NotificationDelivery.channel == "feishu",
+            NotificationDelivery.notification_type == "pending_summary",
+        ).order_by(NotificationDelivery.id.desc()).limit(1).scalar_subquery()
+        delivery_status = func.coalesce(delivery_status, "pending")
+        summary_status = case(
+            (SummaryVersion.id.is_(None), func.coalesce(SummaryJob.status, "pending")),
+            ((SummaryJob.status == "failed") & SummaryJob.snapshot_id.is_not_distinct_from(SummaryVersion.snapshot_id), "failed"),
+            else_=SummaryVersion.status,
+        )
+        cleanup_status = func.coalesce(ItemOccurrence.cleanup_status, "not_eligible")
+        filters = {
+            "processing": delivery_status.not_in(("sent", "failed", "unknown", "unknown_outcome")),
+            "summary_failed": summary_status == "failed",
+            "feishu_failed": delivery_status.in_(("failed", "rejected", "misconfigured")),
+            "feishu_unknown": delivery_status.in_(("unknown", "unknown_outcome")),
+            "awaiting_cleanup": (delivery_status == "sent") & cleanup_status.not_in(("cleaned", "cleaning")),
+            "cleanup_failed": cleanup_status == "cleanup_failed",
+            "recent_success": cleanup_status == "cleaned",
+        }
+        if filter_kind in filters:
+            stmt = stmt.where(filters[filter_kind])
+        count_source = stmt
+        for model in (SummaryVersion, SummaryJob):
+            latest = select(model.id).where(
+                model.logical_item_id == ItemOccurrence.logical_item_id, model.summary_kind == "pending",
+            ).order_by(model.id.desc()).limit(1).correlate(ItemOccurrence).scalar_subquery()
+            stmt = stmt.outerjoin(model, model.id == latest)
+        if filter_kind == "summary_failed":
+            count_source = stmt
+        total = session.scalar(count_source.with_only_columns(func.count(), maintain_column_froms=True))
+        stmt = stmt.add_columns(delivery_status, summary_status).offset((page - 1) * page_size).limit(page_size)
+        rows = session.execute(stmt.order_by(
+            ItemOccurrence.received_at.desc(), ItemOccurrence.id
+        )).all()
+        items = []
+        for row, delivery, summary in rows:
+            cleaned = row.cleanup_status == "cleaned" or row.occurrence_status == "cleaned"
+            items.append({
+                "id": row.id,
+                "logical_item_id": row.logical_item_id,
+                "occurrence_key": row.occurrence_key,
+                "title": None if cleaned else row.title,
+                "sender": None if cleaned else row.sender,
+                "current_node": None if cleaned else row.current_node,
+                "received_at": row.received_at.isoformat() if row.received_at else None,
+                "last_seen_at": row.last_seen_at.isoformat() if row.last_seen_at else None,
+                "summary_status": summary,
+                "feishu_status": delivery or "pending",
+                "cleanup_status": row.cleanup_status or "not_eligible",
+                "occurrence_status": row.occurrence_status,
+                "cleaned_at": row.cleaned_at.isoformat() if row.cleaned_at else None,
+                "notify_fingerprint": row.notify_fingerprint,
+                "allow_renotify": row.allow_renotify,
+            })
+        return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
-def pending_notification_detail(settings: Settings, occurrence_id: int) -> dict:
-    detail = lifecycle_pending_detail(settings, occurrence_id)
-    engine = create_db_engine(settings.database_path)
-    try:
+def pending_notification_detail(settings: Settings, occurrence_id: int, *, engine=None) -> dict:
+    detail = lifecycle_pending_detail(settings, occurrence_id, engine=engine)
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             occurrence = session.get(ItemOccurrence, occurrence_id)
             if occurrence is not None:
@@ -361,8 +317,6 @@ def pending_notification_detail(settings: Settings, occurrence_id: int) -> dict:
                     detail.update(title=None, sender=None, current_node=None, snapshot=None,
                                   evidence_files=[], attachments=[], ollama_summary=None,
                                   can_retry_summary=False, can_retry_delivery=False, can_cleanup=False)
-    finally:
-        engine.dispose()
     return detail
 
 
@@ -430,9 +384,8 @@ def _pending_pipeline_stages(
     }
 
 
-def retry_pending_summary(settings: Settings, occurrence_id: int) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
+def retry_pending_summary(settings: Settings, occurrence_id: int, *, engine=None) -> dict:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             occurrence = session.get(ItemOccurrence, occurrence_id)
@@ -459,13 +412,10 @@ def retry_pending_summary(settings: Settings, occurrence_id: int) -> dict:
                 payload_json=__import__("json").dumps({"occurrence_id": occurrence_id, "force": True}))
             session.add(task); session.commit()
             return {"task_id": task.id, "stage": task.stage, "status": task.status}
-    finally:
-        engine.dispose()
 
 
-def retry_pending_delivery(settings: Settings, occurrence_id: int) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
+def retry_pending_delivery(settings: Settings, occurrence_id: int, *, engine=None) -> dict:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             occurrence = session.get(ItemOccurrence, occurrence_id)
             if occurrence is None or occurrence.logical_item_id is None:
@@ -481,13 +431,10 @@ def retry_pending_delivery(settings: Settings, occurrence_id: int) -> dict:
                 raise ValueError(f"delivery retry requires confirmed failure: {delivery.status}")
             result = retry_pending_summary_delivery(engine, settings, delivery.id)
             return {"delivery_id": delivery.id, "status": result.status}
-    finally:
-        engine.dispose()
 
 
-def cleanup_pending(settings: Settings, occurrence_id: int, *, force: bool = False) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
+def cleanup_pending(settings: Settings, occurrence_id: int, *, force: bool = False, engine=None) -> dict:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             occurrence = session.get(ItemOccurrence, occurrence_id)
             if occurrence is None or occurrence.channel != "pending":
@@ -498,18 +445,15 @@ def cleanup_pending(settings: Settings, occurrence_id: int, *, force: bool = Fal
             result = perform_cleanup(session, occurrence, settings, now, force=force, retry_failed=True)
             session.commit()
             return result
-    finally:
-        engine.dispose()
 
 
-def reconcile_pending_delivery(settings: Settings, occurrence_id: int, *, delivery_id: int, outcome: str, confirmed: bool) -> dict:
+def reconcile_pending_delivery(settings: Settings, occurrence_id: int, *, delivery_id: int, outcome: str, confirmed: bool, engine=None) -> dict:
     """Record the operator's observation locally; never send or clean implicitly."""
     if confirmed is not True or outcome not in {"sent", "failed"}:
         raise ValueError("请先在飞书核对投递结果并明确确认")
     from oa_knowledge.db.models import PipelineEvent
     import json
-    engine = create_db_engine(settings.database_path)
-    try:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             occurrence = session.get(ItemOccurrence, occurrence_id)
@@ -533,11 +477,9 @@ def reconcile_pending_delivery(settings: Settings, occurrence_id: int, *, delive
                     details_json=json.dumps({"delivery_id": delivery_id, "occurrence_id": occurrence_id})))
             session.commit()
             return {"delivery_id": delivery_id, "status": outcome}
-    finally:
-        engine.dispose()
 
 
-def sync_pending_occurrence(settings: Settings, occurrence_id: int) -> dict:
+def sync_pending_occurrence(settings: Settings, occurrence_id: int, *, engine=None) -> dict:
     """Enqueue an on-demand OA re-sync for one cleaned Pending occurrence.
 
     Refreshes only the display columns (title/sender/current_node/deadline) from
@@ -546,8 +488,7 @@ def sync_pending_occurrence(settings: Settings, occurrence_id: int) -> dict:
     """
     from oa_knowledge.production_pipeline import ProductionQueue
 
-    engine = create_db_engine(settings.database_path)
-    try:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             occurrence = session.get(ItemOccurrence, occurrence_id)
             if occurrence is None or occurrence.channel != "pending":
@@ -562,13 +503,10 @@ def sync_pending_occurrence(settings: Settings, occurrence_id: int) -> dict:
             payload={"occurrence_id": occurrence_id},
         )
         return {"task_id": task_id, "stage": "oa_resync", "status": "queued"}
-    finally:
-        engine.dispose()
 
 
-def cleanup_eligible_pending(settings: Settings) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
+def cleanup_eligible_pending(settings: Settings, *, engine=None) -> dict:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             now = datetime.now(timezone.utc)
             rows = session.scalars(select(ItemOccurrence).where(
@@ -584,8 +522,6 @@ def cleanup_eligible_pending(settings: Settings) -> dict:
                     cleaned += 1
             session.commit()
             return {"cleaned": cleaned}
-    finally:
-        engine.dispose()
 
 
 # ---------------------------------------------------------------------------
@@ -598,123 +534,113 @@ _ARCHIVE_STATUS_MAP = {
 }
 
 
+def _done_query(query, attachment_review, ids=None):
+    statement = select(OAManifestItem, OAItem).outerjoin(
+        OAItem, OAItem.oa_item_key == OAManifestItem.oa_item_key,
+    )
+    if query:
+        pattern = f"%{query.strip()}%"
+        statement = statement.where(OAManifestItem.title.ilike(pattern) | OAManifestItem.sender.ilike(pattern))
+    if attachment_review == "no_attachment":
+        statement = statement.where(OAManifestItem.processing_status == "no_attachment")
+    if ids is not None:
+        # Large workspaces can exceed SQLite's bound-variable limit.
+        included = func.json_each(json.dumps(ids)).table_valued("value")
+        statement = statement.where(OAManifestItem.id.in_(select(included.c.value)))
+    return statement
+
+
 def done_archives_list(
     settings: Settings, *, page: int = 1, page_size: int = 100,
     query: str | None = None, archive_status: str | None = None,
     markdown_status: str | None = None, handoff_status: str | None = None,
     simple_status: str | None = None,
     attachment_review: str | None = None,
+    engine=None,
 ) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
-        with Session(engine) as session:
-            if simple_status is not None or attachment_review is not None:
-                # 服务端按简化状态筛选：先算出候选 manifest id 集合，再正确分页
-                # 与计数，避免“先分页后过滤”导致 total / 页数错误（plan Task 2）。
-                status_map = _done_simple_status_map(session)
-                candidate_ids = [mid for mid, (state, _label, _reason) in status_map.items() if state == simple_status]
-                stmt = select(OAManifestItem)
-                if attachment_review == "no_attachment":
-                    stmt = stmt.where(OAManifestItem.processing_status == "no_attachment")
-                if query:
-                    pattern = f"%{query.strip()}%"
-                    stmt = stmt.where(
-                        OAManifestItem.title.ilike(pattern) | OAManifestItem.sender.ilike(pattern)
-                    )
-                if simple_status is not None:
-                    if candidate_ids:
-                        stmt = stmt.where(OAManifestItem.id.in_(candidate_ids))
-                    else:
-                        stmt = stmt.where(False)
-                total = session.scalar(select(func.count()).select_from(stmt.subquery())) or 0
-                rows = session.scalars(
-                    stmt.order_by(OAManifestItem.list_page, OAManifestItem.list_ordinal, OAManifestItem.id)
-                    .offset((page - 1) * page_size).limit(page_size)
-                ).all()
-                items = []
-                for row in rows:
-                    archived = session.scalar(select(OAItem).where(OAItem.oa_item_key == row.oa_item_key))
-                    archive_relpath = row.archive_relpath or (archived.archive_relpath if archived else None)
-                    file_count = (
-                        0 if row.processing_status == "no_attachment"
-                        else count_original_files(settings.data_root, archive_relpath) if archive_relpath else None
-                    )
-                    simple = _enrich_done_item(session, settings, row, archived, None, None)
-                    if simple is None:
+    with managed_session(settings, engine) as session:
+        all_facts = status_map = candidate_ids = None
+        if simple_status or markdown_status or handoff_status:
+            # Apply all derived filters before pagination. Reuse projections for
+            # the visible page, without loading every attachment and parser job.
+            manifests = session.execute(select(
+                OAManifestItem.id, OAManifestItem.oa_item_key, OAManifestItem.processing_status,
+                OAManifestItem.matched_exclusion_keyword,
+            )).all()
+            archives, all_facts = done_overview_facts(session)
+            status_map = _done_simple_status_map(
+                session, items=archives, facts=all_facts, manifests=manifests,
+                task_facts=_latest_done_task_facts(session),
+            )
+            by_key = {item.oa_item_key: all_facts[item.id] for item in archives}
+            candidate_ids = []
+            for manifest in manifests:
+                if simple_status and status_map[manifest.id][0] != simple_status:
+                    continue
+                if markdown_status or handoff_status:
+                    md = _markdown_state(manifest, by_key.get(manifest.oa_item_key))
+                    if markdown_status and md["label"] != markdown_status:
                         continue
-                    items.append({
-                        "id": row.id,
-                        "item_id": row.workitem_id_text,
-                        "title": row.title,
-                        "sender": row.sender,
-                        "initiated_at": row.initiated_at.isoformat() if row.initiated_at else None,
-                        "completed_at": row.completed_at.isoformat() if row.completed_at else None,
-                        "completed_at_text": row.completed_at_text,
-                        "pipeline_status": row.processing_status,
-                        "no_attachment_confirmed": row.no_attachment_confirmed,
-                        "archive_relpath": row.archive_relpath or (archived.archive_relpath if archived else None),
-                        "file_count": file_count,
-                        "attachment_review_label": (
-                            "0（待人工复核）" if row.processing_status == "no_attachment" else None
-                        ),
-                        "attachment_names": original_file_names(settings.data_root, archive_relpath),
-                        "simple_status": simple["state"],
-                        "delivery": delivery_facts(session, archived) if archived else None,
-                        "simple_status_label": simple["label"],
-                        "attention_reason": simple["reason"],
-                        "updated_at": simple["updated_at"],
-                    })
-                return {
-                    "items": items,
-                    "total": total,
-                    "page": page,
-                    "page_size": page_size,
-                    "metrics": _done_list_metrics(settings, session),
-                    "lifecycle_pilot_status": "validated" if total else "waiting_for_user_completion",
-                }
+                    if handoff_status and _handoff_status_for_item(settings, md)["label"] != handoff_status:
+                        continue
+                candidate_ids.append(manifest.id)
+        stmt = _done_query(query, attachment_review, candidate_ids)
+        if archive_status:
+            label = case(_ARCHIVE_STATUS_MAP, value=OAManifestItem.processing_status, else_=OAManifestItem.processing_status)
+            stmt = stmt.where(label == archive_status)
+        total = session.scalar(stmt.with_only_columns(func.count(OAManifestItem.id))) or 0
+        rows = session.execute(stmt.order_by(
+            OAManifestItem.list_page, OAManifestItem.list_ordinal, OAManifestItem.id,
+        ).offset((page - 1) * page_size).limit(page_size)).all()
+        archives = [item for _, item in rows if item is not None]
+        page_manifests = [manifest for manifest, _ in rows]
+        facts = all_facts if all_facts is not None else delivery_facts_map(session, archives)
+        if status_map is None:
+            status_map = _done_simple_status_map(session, items=archives, facts=facts, manifests=page_manifests)
+        tasks = {}
+        if page_manifests:
+            for task in session.execute(select(
+                PipelineTask.id, PipelineTask.logical_item_key, PipelineTask.stage, PipelineTask.status,
+                PipelineTask.recoverable,
+            ).where(
+                PipelineTask.logical_item_key.in_([manifest.oa_item_key for manifest in page_manifests]),
+                PipelineTask.stage.in_(tuple(_DONE_STAGE_ORDER)),
+            )):
+                tasks.setdefault(task.logical_item_key, []).append(task)
 
-            base = lifecycle_done_list(settings, page=page, page_size=page_size, query=query)
-            enriched = []
-            for it in base["items"]:
-                manifest = session.get(OAManifestItem, it["id"])
-                archive_status_label = _ARCHIVE_STATUS_MAP.get(manifest.processing_status, manifest.processing_status) if manifest else None
-                md = _markdown_status_for_item(session, it, manifest)
-                handoff = _handoff_status_for_item(settings, md)
-                archived = session.scalar(select(OAItem).where(
-                    OAItem.oa_item_key == manifest.oa_item_key
-                )) if manifest else None
-                stages = _done_pipeline_stages(session, manifest, archived, md)
-                if archive_status and archive_status_label != archive_status:
-                    continue
-                if markdown_status and md["label"] != markdown_status:
-                    continue
-                if handoff_status and handoff["label"] != handoff_status:
-                    continue
-                single = _enrich_done_item(session, settings, manifest, archived, md, stages)
-                if single is None:
-                    continue
-                enriched.append({
-                    **it,
-                    "no_attachment_confirmed": manifest.no_attachment_confirmed if manifest else False,
-                    "file_count": 0 if manifest and manifest.processing_status == "no_attachment" else it.get("file_count"),
-                    "attachment_review_label": (
-                        "0（待人工复核）" if manifest and manifest.processing_status == "no_attachment" else None
-                    ),
-                    "archive_status_label": archive_status_label,
-                    "markdown": md,
-                    "handoff": handoff,
-                    "stages": stages,
-                    "local_dir": str(settings.archive_root / manifest.archive_relpath) if manifest and manifest.archive_relpath else None,
-                    "simple_status": single["state"],
-                    "delivery": delivery_facts(session, archived) if archived else None,
-                    "simple_status_label": single["label"],
-                    "attention_reason": single["reason"],
-                    "updated_at": manifest.last_synced_at.isoformat() if manifest and manifest.last_synced_at else None,
-                })
-            base["items"] = enriched
-            return base
-    finally:
-        engine.dispose()
+        items = []
+        for manifest, archived in rows:
+            evidence = facts.get(archived.id) if archived else None
+            md = _markdown_state(manifest, evidence)
+            stages = _done_pipeline_stages(
+                session, manifest, archived, md, tasks=tasks.get(manifest.oa_item_key, []),
+            )
+            state, label, reason = status_map[manifest.id]
+            relpath = manifest.archive_relpath or (archived.archive_relpath if archived else None)
+            names = original_file_names(settings.data_root, relpath)
+            processing = manifest.processing_status
+            items.append({
+                "id": manifest.id, "item_id": manifest.workitem_id_text, "title": manifest.title,
+                "sender": manifest.sender,
+                "initiated_at": manifest.initiated_at.isoformat() if manifest.initiated_at else None,
+                "completed_at": manifest.completed_at.isoformat() if manifest.completed_at else None,
+                "completed_at_text": manifest.completed_at_text,
+                "pipeline_status": processing, "no_attachment_confirmed": manifest.no_attachment_confirmed,
+                "archive_relpath": relpath, "attachment_names": names,
+                "file_count": 0 if processing == "no_attachment" else len(names) if relpath else None,
+                "attachment_review_label": "0（待人工复核）" if processing == "no_attachment" else None,
+                "archive_status_label": _ARCHIVE_STATUS_MAP.get(processing, processing),
+                "markdown": md, "handoff": _handoff_status_for_item(settings, md), "stages": stages,
+                "local_dir": str(settings.archive_root / manifest.archive_relpath) if manifest.archive_relpath else None,
+                "simple_status": state, "simple_status_label": label,
+                "delivery": evidence, "attention_reason": reason,
+                "updated_at": manifest.last_synced_at.isoformat() if manifest.last_synced_at else None,
+            })
+        metrics = _done_list_metrics(settings, session)
+        return {
+            "items": items, "total": total, "page": page, "page_size": page_size, "metrics": metrics,
+            "lifecycle_pilot_status": "validated" if metrics["oa_done_total"] else "waiting_for_user_completion",
+        }
 
 
 def _csv_safe(value: object | None) -> str:
@@ -725,29 +651,13 @@ def _csv_safe(value: object | None) -> str:
 
 def export_done_archives_csv(
     settings: Settings, *, query: str | None = None,
-    simple_status: str | None = None, attachment_review: str | None = None,
-) -> bytes:
+    simple_status: str | None = None, attachment_review: str | None = None, engine=None) -> bytes:
     """Export every Done row matching the current user-visible filters."""
-    engine = create_db_engine(settings.database_path)
-    try:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             status_map = _done_simple_status_map(session)
-            stmt = select(OAManifestItem, OAItem).outerjoin(
-                OAItem, OAItem.oa_item_key == OAManifestItem.oa_item_key,
-            )
-            if query:
-                pattern = f"%{query.strip()}%"
-                stmt = stmt.where(
-                    OAManifestItem.title.ilike(pattern) | OAManifestItem.sender.ilike(pattern)
-                )
-            if attachment_review == "no_attachment":
-                stmt = stmt.where(OAManifestItem.processing_status == "no_attachment")
-            if simple_status is not None:
-                candidate_ids = [
-                    manifest_id for manifest_id, (state, _label, _reason) in status_map.items()
-                    if state == simple_status
-                ]
-                stmt = stmt.where(OAManifestItem.id.in_(candidate_ids)) if candidate_ids else stmt.where(False)
+            ids = [mid for mid, (state, _, _) in status_map.items() if state == simple_status] if simple_status else None
+            stmt = _done_query(query, attachment_review, ids)
             rows = session.execute(stmt.order_by(
                 OAManifestItem.list_page, OAManifestItem.list_ordinal, OAManifestItem.id,
             )).all()
@@ -774,8 +684,6 @@ def export_done_archives_csv(
                     manifest.last_synced_at.isoformat() if manifest.last_synced_at else None,
                 )))
             return ("\ufeff" + output.getvalue()).encode("utf-8")
-    finally:
-        engine.dispose()
 
 
 def _done_list_metrics(settings: Settings, session: Session) -> dict:
@@ -806,39 +714,10 @@ def _simple_done_state(
 ) -> dict[str, str | None]:
     """为单个已办事项计算简化状态（spec §4.1）。"""
     processing_status = manifest.processing_status if manifest is not None else "discovered"
-    from oa_knowledge.web.delivery_facts import delivery_facts
-    facts = delivery_facts(session, archived) if archived else None
-    phase = "markdown" if processing_status in {"downloaded", "no_attachment"} else "download"
-    task = _latest_done_task_facts(session, [manifest.oa_item_key]).get(manifest.oa_item_key, {}).get(phase) if manifest else None
-    state, reason = _classify_done_item(
-        processing_status=processing_status,
-        has_success_item_index=bool(facts and facts["status"] == "complete"),
-        markdown_failed=bool(facts and (facts["status"] in {"failed", "needs_review"} or facts["unsupported"])),
-        task_status=task[0] if task else None,
-        task_phase=phase if task else None,
-    )
-    if facts and facts["status"] == "excluded" and processing_status != "depth_limit_reached":
-        state, reason = "excluded", None
-    if facts and state == "attention" and facts.get("reason"):
-        reason = facts["reason"]
-    return {"state": state, "label": _SIMPLE_DONE_LABELS[state], "reason": reason}
-
-
-def _enrich_done_item(
-    session: Session, settings: Settings, manifest: OAManifestItem | None,
-    archived: OAItem | None, md: dict | None, stages: dict | None,
-) -> dict | None:
-    """计算单个已办事项的简化状态字段（供两种分页路径复用）。"""
-    if manifest is None:
-        return None
-    markdown = md or _markdown_status_for_item(session, {"id": manifest.id}, manifest)
-    single = _simple_done_state(session, manifest, archived, markdown)
-    return {
-        "state": single["state"],
-        "label": single["label"],
-        "reason": single["reason"],
-        "updated_at": manifest.last_synced_at.isoformat() if manifest.last_synced_at else None,
-    }
+    facts = delivery_facts_map(session, [archived])[archived.id] if archived else {}
+    tasks = _latest_done_task_facts(session, [manifest.oa_item_key]).get(manifest.oa_item_key, {}) if manifest else {}
+    state, label, reason = _done_state(processing_status, facts, tasks)
+    return {"state": state, "label": label, "reason": reason}
 
 
 _DONE_STAGE_ORDER = {
@@ -872,19 +751,21 @@ def _done_pipeline_stages(
     manifest: OAManifestItem | None,
     archived: OAItem | None,
     markdown: dict,
+    *, tasks=None,
 ) -> dict[str, str]:
+    if manifest and manifest.processing_status == "depth_limit_reached":
+        return {"discovery": "done", "download": "review", "verification": "review",
+                "markdown": "pending", "classification": "pending", "publication": "pending"}
     if manifest and (manifest.processing_status == "skipped" or manifest.matched_exclusion_keyword):
         return {"discovery": "done", **{stage: "skipped" for stage in
                 ("download", "verification", "markdown", "classification", "publication")}}
-    tasks = list(session.scalars(select(PipelineTask).where(
-        PipelineTask.logical_item_key == (manifest.oa_item_key if manifest else ""),
-        PipelineTask.stage.in_(tuple(_DONE_STAGE_ORDER)),
-    )))
-    status_rank = {"running": 0, "queued": 1, "failed": 2, "completed": 3}
-    tasks.sort(key=lambda row: (
-        status_rank.get(row.status, 4), row.priority, -row.id,
-    ))
-    task = tasks[0] if tasks else None
+    if tasks is None:
+        tasks = session.scalars(select(PipelineTask).where(
+            PipelineTask.logical_item_key == (manifest.oa_item_key if manifest else ""),
+            PipelineTask.stage.in_(tuple(_DONE_STAGE_ORDER)),
+        ))
+    status_rank = {"running": 0, "queued": 1, "local_queued": 1}
+    task = min(tasks, key=lambda row: (status_rank.get(row.status, 2), -row.id), default=None)
     manifest_status = manifest.processing_status if manifest else "discovered"
     if manifest_status in {"downloaded", "no_attachment"}:
         download = "done"
@@ -924,24 +805,29 @@ def _done_pipeline_stages(
 
 
 def _markdown_status_for_item(session: Session, it: dict, manifest: OAManifestItem | None) -> dict:
+    if manifest is None or manifest.processing_status == "skipped" or manifest.matched_exclusion_keyword:
+        return _markdown_state(manifest, None)
+    archived = session.scalar(select(OAItem).where(OAItem.oa_item_key == manifest.oa_item_key))
+    facts = delivery_facts_map(session, [archived])[archived.id] if archived else None
+    return _markdown_state(manifest, facts)
+
+
+def _markdown_state(manifest, facts) -> dict:
+    if manifest and manifest.processing_status == "depth_limit_reached":
+        return {"label": "需人工复核", "status": "needs_review"}
     if manifest and (manifest.processing_status == "skipped" or manifest.matched_exclusion_keyword):
         return {"label": "已排除", "status": "excluded"}
-    if manifest is None:
-        return {"label": "待转换", "status": "pending"}
-    archived = session.scalar(select(OAItem).where(OAItem.oa_item_key == manifest.oa_item_key))
-    if archived is None:
-        return {"label": "待转换", "status": "pending"}
-    exports = session.scalars(select(MarkdownExport).join(
-        ArchivedFile, ArchivedFile.id == MarkdownExport.source_file_id
-    ).where(ArchivedFile.oa_item_id == archived.id)).all()
-    if not exports:
-        return {"label": "待转换", "status": "pending"}
-    if any(e.status == "failed" for e in exports):
-        return {"label": "转换失败", "status": "failed"}
-    if any(e.status == "success" for e in exports):
-        return {"label": "转换成功", "status": "success"}
-    if any(e.status in {"queued", "running"} for e in exports):
-        return {"label": "转换中", "status": "running"}
+    if facts:
+        if facts["status"] == "excluded":
+            return {"label": "已排除", "status": "excluded"}
+        if facts["failed"]:
+            return {"label": "转换失败", "status": "failed"}
+        if facts["expected"] and facts["successful"] == facts["expected"]:
+            return {"label": "转换成功", "status": "success"}
+        if facts["status"] == "working":
+            return {"label": "转换中", "status": "running"}
+        if facts["successful"] or facts["unsupported"]:
+            return {"label": "部分转换", "status": "partial"}
     return {"label": "待转换", "status": "pending"}
 
 
@@ -964,106 +850,122 @@ def _handoff_status_for_item(settings: Settings, md: dict) -> dict:
 
 def markdown_outputs_list(
     settings: Settings, *, page: int = 1, page_size: int = 50, query: str | None = None, status: str | None = None,
-    category: str | None = None, issuer: str | None = None,
+    category: str | None = None, issuer: str | None = None, engine=None,
 ) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
-        with Session(engine) as session:
-            from oa_knowledge.source_library import attachment_only_library
-            attachments_only = attachment_only_library(session)
-            condition = MarkdownExport.document_kind != 'item_index' if attachments_only else True
-            total = session.scalar(select(func.count()).select_from(MarkdownExport).where(condition)) or 0
-            exports = session.scalars(
-                select(MarkdownExport)
-                .where(condition)
-                .order_by(MarkdownExport.generated_at.desc(), MarkdownExport.id.desc())
-                .offset((page - 1) * page_size)
-                .limit(page_size)
-            ).all()
-            docs = []
-            for export in exports:
-                source_file = session.get(ArchivedFile, export.source_file_id) if export.source_file_id else None
-                oa_item = session.get(OAItem, source_file.oa_item_id) if source_file and source_file.oa_item_id else None
-                manifest = session.scalar(select(OAManifestItem).where(
-                    OAManifestItem.oa_item_key == oa_item.oa_item_key
-                )) if oa_item else None
-                artifact = session.get(ParseArtifact, export.parse_artifact_id) if export.parse_artifact_id else None
-                quality = artifact.quality_status if artifact else None
-                docs.append({
-                    "id": export.id,
-                    "markdown_relpath": export.markdown_relpath,
-                    "source_file": source_file.original_name if source_file else None,
-                    "source_oa_item": manifest.title if manifest else None,
-                    "engine": export.parse_engine,
-                    "quality": quality or "unknown",
-                    "generated_at": export.generated_at.isoformat() if export.generated_at else None,
-                    "oaradar_path": str(settings.markdown_root / export.markdown_relpath),
-                    "llm_wiki_path": str(settings.markdown_root / export.markdown_relpath),
-                    "delivery_status": "exported" if export.status == "success" else export.status,
-                })
-            # V2 consumes Markdown by Done item, while retaining the legacy
-            # attachment ledger payload above for existing clients during the
-            # compatibility window.  No paths are made absolute or user supplied.
-            from oa_knowledge.web.delivery_facts import delivery_facts_map
-            from oa_knowledge.web.workflow_views import DELIVERY_LABELS
-            stmt = select(OAItem).where(OAItem.source_channel == "done")
-            if query and query.strip():
-                pattern = f"%{query.strip()}%"
-                stmt = stmt.where(or_(OAItem.title.ilike(pattern), OAItem.external_issuer.ilike(pattern)))
-            source_category = category if attachments_only and category in {'SELF','GROUP','EXTERNAL','PUBLICATION','UNKNOWN'} else None
-            if category and not source_category:
-                stmt = stmt.where(OAItem.internal_category == category)
-            if issuer and issuer.strip():
-                stmt = stmt.where(OAItem.external_issuer.ilike(f"%{issuer.strip()}%"))
-            candidates = session.scalars(stmt.order_by(OAItem.completed_at.desc(), OAItem.id.desc())).all()
-            facts_map = delivery_facts_map(session, candidates)
-            if source_category:
-                candidates = [item for item in candidates if facts_map[item.id].get('archive_category_id') == source_category]
+    with managed_session(settings, engine) as session:
+        from oa_knowledge.source_library import attachment_only_library
+        attachments_only = attachment_only_library(session)
+        condition = MarkdownExport.document_kind != 'item_index' if attachments_only else True
+        total = session.scalar(select(func.count()).select_from(MarkdownExport).where(condition)) or 0
+        exports = session.execute(
+            select(MarkdownExport, ArchivedFile.original_name, OAManifestItem.title, ParseArtifact.quality_status)
+            .select_from(MarkdownExport)
+            .outerjoin(ArchivedFile, ArchivedFile.id == MarkdownExport.source_file_id)
+            .outerjoin(OAItem, OAItem.id == ArchivedFile.oa_item_id)
+            .outerjoin(OAManifestItem, OAManifestItem.oa_item_key == OAItem.oa_item_key)
+            .outerjoin(ParseArtifact, ParseArtifact.id == MarkdownExport.parse_artifact_id)
+            .where(condition)
+            .order_by(MarkdownExport.generated_at.desc(), MarkdownExport.id.desc())
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).all()
+        docs = []
+        for export, source_name, manifest_title, quality in exports:
+            docs.append({
+                "id": export.id,
+                "markdown_relpath": export.markdown_relpath,
+                "source_file": source_name,
+                "source_oa_item": manifest_title,
+                "engine": export.parse_engine,
+                "quality": quality or "unknown",
+                "generated_at": export.generated_at.isoformat() if export.generated_at else None,
+                "oaradar_path": str(settings.markdown_root / export.markdown_relpath),
+                "llm_wiki_path": str(settings.markdown_root / export.markdown_relpath),
+                "delivery_status": "exported" if export.status == "success" else export.status,
+            })
+        # V2 consumes Markdown by Done item, while retaining the legacy
+        # attachment ledger payload above for existing clients during the
+        # compatibility window.  No paths are made absolute or user supplied.
+        from oa_knowledge.web.workflow_views import DELIVERY_LABELS
+        stmt = select(OAItem).where(OAItem.source_channel == "done")
+        if query and query.strip():
+            pattern = f"%{query.strip()}%"
+            stmt = stmt.where(or_(OAItem.title.ilike(pattern), OAItem.external_issuer.ilike(pattern)))
+        source_category = category if attachments_only and category in {'SELF','GROUP','EXTERNAL','PUBLICATION','UNKNOWN'} else None
+        if category and not source_category:
+            stmt = stmt.where(OAItem.internal_category == category)
+        if issuer and issuer.strip():
+            stmt = stmt.where(OAItem.external_issuer.ilike(f"%{issuer.strip()}%"))
+        if source_category or status:
+            from oa_knowledge.db.models import ItemDeliveryProjection as Projection
+            projected = stmt.join(Projection, Projection.oa_item_key == OAItem.oa_item_key)
             if status:
-                candidates = [item for item in candidates if facts_map[item.id]["status"] == status]
-            item_total = len(candidates)
-            archived_items = candidates[(page - 1) * page_size:page * page_size]
-            items = []
-            for item in archived_items:
-                item_exports = session.scalars(select(MarkdownExport).where(
-                    MarkdownExport.oa_item_id == item.id,
-                ).order_by(MarkdownExport.id)).all()
-                # Older attachment exports did not have oa_item_id.  Read them
-                # as facts without manufacturing a new association.
-                if not item_exports:
-                    item_exports = session.scalars(select(MarkdownExport).join(
-                        ArchivedFile, ArchivedFile.id == MarkdownExport.source_file_id,
-                    ).where(ArchivedFile.oa_item_id == item.id)).all()
-                index = next((row for row in item_exports if row.document_kind == "item_index"), None) if not attachments_only else None
-                attachments = [row for row in item_exports if row.document_kind != "item_index"]
-                facts = facts_map[item.id]
-                delivery_status = DELIVERY_LABELS[facts["status"]]
-                items.append({
-                    "id": item.id,
-                    "title": item.title,
-                    "source_type": item.source_type or "unknown",
-                    "internal_category": item.internal_category,
-                    "external_issuer": item.external_issuer,
-                    "markdown_count": sum(row.status == "success" for row in attachments),
-                    "delivery_status": delivery_status,
-                    "delivery": facts,
-                    "status": facts["status"],
-                    "index_relpath": index.markdown_relpath if index else None,
-                    "archive_category_id": facts.get('archive_category_id'),
-                    "source_relpath": item.archive_relpath,
-                    "updated_at": max((row.generated_at.isoformat() for row in attachments if row.generated_at),default=None),
-                    "documents": [
-                        {"id": row.id, "relpath": row.markdown_relpath, "status": row.status,
-                         "source_file_id": row.source_file_id, "error_code": row.last_error_code}
-                        for row in attachments
-                    ],
-                })
-            return {
-                "documents": docs, "total": total, "page": page, "page_size": page_size,
-                "items": items, "item_total": item_total,
-            }
-    finally:
-        engine.dispose()
+                projected = projected.where(Projection.status == status)
+            if source_category:
+                projected = projected.where(func.json_extract(Projection.facts_json, "$.archive_category_id") == source_category)
+            # Historical rows may precede projection backfill. Evaluate only those gaps.
+            missing = session.scalars(stmt.where(~select(Projection.oa_item_key).where(
+                Projection.oa_item_key == OAItem.oa_item_key).exists())).all()
+            matched_ids = []
+            if missing:
+                for item_id, facts in delivery_facts_map(session, missing).items():
+                    if ((not status or facts["status"] == status)
+                            and (not source_category or facts.get("archive_category_id") == source_category)):
+                        matched_ids.append(item_id)
+            matching = projected.with_only_columns(OAItem.id, maintain_column_froms=True)
+            matches = OAItem.id.in_(matching)
+            if matched_ids:
+                legacy_ids = func.json_each(json.dumps(matched_ids)).table_valued("value")
+                matches = or_(matches, OAItem.id.in_(select(legacy_ids.c.value)))
+            stmt = stmt.where(matches)
+        item_total = session.scalar(select(func.count()).select_from(stmt.subquery()))
+        archived_items = session.scalars(stmt.order_by(OAItem.completed_at.desc(), OAItem.id.desc())
+                                         .offset((page - 1) * page_size).limit(page_size)).all()
+        facts_map = delivery_facts_map(session, archived_items)
+        exports_by_item = {item.id: [] for item in archived_items}
+        if exports_by_item:
+            for export in session.scalars(select(MarkdownExport).where(
+                MarkdownExport.oa_item_id.in_(exports_by_item),
+            ).order_by(MarkdownExport.id)):
+                exports_by_item[export.oa_item_id].append(export)
+        # Historical exports may identify their item only through the source file.
+        missing_ids = [item_id for item_id, exports in exports_by_item.items() if not exports]
+        if missing_ids:
+            for item_id, export in session.execute(select(ArchivedFile.oa_item_id, MarkdownExport)
+                .join_from(MarkdownExport, ArchivedFile, ArchivedFile.id == MarkdownExport.source_file_id)
+                .where(ArchivedFile.oa_item_id.in_(missing_ids)).order_by(MarkdownExport.id)):
+                exports_by_item[item_id].append(export)
+        items = []
+        for item in archived_items:
+            item_exports = exports_by_item[item.id]
+            index = next((row for row in item_exports if row.document_kind == "item_index"), None) if not attachments_only else None
+            attachments = [row for row in item_exports if row.document_kind != "item_index"]
+            facts = facts_map[item.id]
+            delivery_status = DELIVERY_LABELS[facts["status"]]
+            items.append({
+                "id": item.id,
+                "title": item.title,
+                "source_type": item.source_type or "unknown",
+                "internal_category": item.internal_category,
+                "external_issuer": item.external_issuer,
+                "markdown_count": sum(row.status == "success" for row in attachments),
+                "delivery_status": delivery_status,
+                "delivery": facts,
+                "status": facts["status"],
+                "index_relpath": index.markdown_relpath if index else None,
+                "archive_category_id": facts.get('archive_category_id'),
+                "source_relpath": item.archive_relpath,
+                "updated_at": max((row.generated_at.isoformat() for row in attachments if row.generated_at),default=None),
+                "documents": [
+                    {"id": row.id, "relpath": row.markdown_relpath, "status": row.status,
+                     "source_file_id": row.source_file_id, "error_code": row.last_error_code}
+                    for row in attachments
+                ],
+            })
+        return {
+            "documents": docs, "total": total, "page": page, "page_size": page_size,
+            "items": items, "item_total": item_total,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1169,10 +1071,9 @@ def maintenance_action(settings: Settings, config_path: Path | None, action: str
 # Per-item retry (plan §7.2 / §8.2)
 # ---------------------------------------------------------------------------
 
-def retry_done_archive(settings: Settings, manifest_id: int) -> dict:
+def retry_done_archive(settings: Settings, manifest_id: int, *, engine=None) -> dict:
     from uuid import uuid4
-    engine = create_db_engine(settings.database_path)
-    try:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             session.connection().exec_driver_sql("BEGIN IMMEDIATE")
             manifest = session.get(OAManifestItem, manifest_id)
@@ -1193,14 +1094,11 @@ def retry_done_archive(settings: Settings, manifest_id: int) -> dict:
                 idempotency_key=f"ui-archive:{manifest.id}:{uuid4().hex}")
             session.add(task); session.commit()
             return {"task_id": task.id, "status": task.status, "enqueued": True}
-    finally:
-        engine.dispose()
 
 
-def rebuild_markdown_export(settings: Settings, export_id: int) -> dict:
+def rebuild_markdown_export(settings: Settings, export_id: int, *, engine=None) -> dict:
     from oa_knowledge.web.workflow_views import retry_markdown_item
-    engine = create_db_engine(settings.database_path)
-    try:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             export = session.get(MarkdownExport, export_id)
             if export is None:
@@ -1209,6 +1107,4 @@ def rebuild_markdown_export(settings: Settings, export_id: int) -> dict:
             item_id = export.oa_item_id or (source.oa_item_id if source else None)
             if item_id is None:
                 raise LookupError("done item not found")
-        return {"export_id": export_id, **retry_markdown_item(settings, item_id)}
-    finally:
-        engine.dispose()
+        return {"export_id": export_id, **retry_markdown_item(settings, item_id, engine=engine)}

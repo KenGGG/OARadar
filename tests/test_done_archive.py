@@ -63,6 +63,39 @@ def test_verified_done_archive_gets_stable_markdown_handoff_signature(config_fil
     assert result.content_signature is not None
 
 
+def test_daily_and_verified_handoff_use_one_key_for_whole_archive(config_file):
+    from oa_knowledge.daily_done import DailyDoneRunner
+    from oa_knowledge.production_pipeline import ProductionQueue
+    from oa_knowledge.db.models import PipelineTask
+    settings = load_settings(config_file)
+    upgrade_database(settings.database_path)
+    runner = DailyDoneRunner(settings)
+    queue = ProductionQueue(runner.engine)
+    try:
+        with Session(runner.engine) as db:
+            item = _verified_item(db, settings)
+            key = item.oa_item_key
+            signature = verify_done_archive(db, settings, key).content_signature
+            db.commit()
+        runner.state = dict(baseline_keys=[key], baseline_file_id=1, baseline_item_id=1, inventory_job_id=2)
+        params = {'params': {'source_keys': [key]}}
+        assert queue.enqueue_delivery(key, signature)
+        assert runner._enqueue_delivery(params) == 0
+        with Session(runner.engine) as db:
+            assert db.query(PipelineTask).count() == 1
+            source = db.query(ArchivedFile).filter_by(attachment_key='source').one()
+            source.size_bytes, source.sha256 = _archive_file(settings, source.local_relpath, b'changed synthetic')
+            db.flush()
+            signature = verify_done_archive(db, settings, key).content_signature
+            db.commit()
+        assert runner._enqueue_delivery(params) == 1
+        assert not queue.enqueue_delivery(key, signature)
+        with Session(runner.engine) as db:
+            assert db.query(PipelineTask).count() == 2
+    finally:
+        runner.close()
+
+
 def test_done_archive_hash_mismatch_is_not_accepted(config_file) -> None:
     settings = load_settings(config_file)
     upgrade_database(settings.database_path)

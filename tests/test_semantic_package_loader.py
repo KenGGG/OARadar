@@ -30,7 +30,7 @@ def test_loader_reuses_existing_parse_artifact_without_opening_originals(tmp_pat
     cache_root = tmp_path / "cache"
     artifact_path = cache_root / "parsed.md"
     artifact_path.parent.mkdir(parents=True)
-    artifact_path.write_text("示例市工业和信息化局\n公开通知", encoding="utf-8")
+    artifact_path.write_text("澄川市工业和信息化局\n公开通知", encoding="utf-8", newline="\n")
     settings = Settings(runtime={"state_root": tmp_path / "state", "cache_root": cache_root})
     with factory.begin() as session:
         session.add_all((
@@ -55,12 +55,12 @@ def test_loader_reuses_existing_parse_artifact_without_opening_originals(tmp_pat
 
     package, eligibility = DatabaseSemanticPackageLoader(factory, settings)("done:one")
 
-    assert package.parsed_attachments == (("公开通知.pdf", "示例市工业和信息化局\n公开通知"),)
+    assert package.parsed_attachments == (("公开通知.pdf", "澄川市工业和信息化局\n公开通知"),)
     assert package.parse_artifact_hashes == (sha256_file(artifact_path),)
     assert eligibility.status == "allowed"
     loader = DatabaseSemanticPackageLoader(factory, settings)
-    assert loader.load_file_text(file.id) == ("示例市工业和信息化局\n公开通知", "d" * 64)
-    artifact_path.write_text("tampered", encoding="utf-8")
+    assert loader.load_file_text(file.id) == ("澄川市工业和信息化局\n公开通知", "d" * 64)
+    artifact_path.write_text("tampered", encoding="utf-8", newline="\n")
     assert loader.load_file_text(file.id) is None
 
 
@@ -71,7 +71,7 @@ def test_loader_reads_verified_direct_text_only_when_no_parse_artifact_exists(tm
     data_root = tmp_path / "data"
     source = data_root / "originals" / "public.txt"
     source.parent.mkdir(parents=True)
-    source.write_text("示例市工业和信息化局\n关于公开事项的通知", encoding="utf-8")
+    source.write_text("澄川市工业和信息化局\n关于公开事项的通知", encoding="utf-8", newline="\n")
     settings = Settings(app={"data_root": data_root}, runtime={"state_root": tmp_path / "state", "cache_root": tmp_path / "cache"})
     with factory.begin() as session:
         session.add_all((
@@ -87,13 +87,13 @@ def test_loader_reads_verified_direct_text_only_when_no_parse_artifact_exists(tm
 
     package, eligibility = DatabaseSemanticPackageLoader(factory, settings)("done:text")
 
-    assert package.parsed_attachments == (("public.txt", "示例市工业和信息化局\n关于公开事项的通知"),)
+    assert package.parsed_attachments == (("public.txt", "澄川市工业和信息化局\n关于公开事项的通知"),)
     assert package.parse_artifact_hashes == (sha256_file(source),)
     assert eligibility.status == "allowed"
     with factory() as session:
         file_id = session.query(ArchivedFile).filter_by(original_name="public.txt").one().id
     assert DatabaseSemanticPackageLoader(factory, settings).load_file_text(file_id) == (
-        "示例市工业和信息化局\n关于公开事项的通知", sha256_file(source)
+        "澄川市工业和信息化局\n关于公开事项的通知", sha256_file(source)
     )
 
 

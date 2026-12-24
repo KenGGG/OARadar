@@ -82,14 +82,17 @@ export interface WorkflowSummary {
   status: BusinessTone; headline: string; enabled: boolean | null; total: number; eligible: number
   complete: number; pending: number; failed: number; excluded: number
   last_success_at: string | null; last_scan_at: string | null; next_run_at: string | null
-  partial?: number; review?: number; expected_files?: number; successful_files?: number; unsupported_files?: number
+  partial?: number; review?: number; expected_files?: number; successful_files?: number; unsupported_files?: number; failed_files?: number
 }
 export interface SimpleStatusResponse {
   archive: WorkflowSummary
   markdown: WorkflowSummary
+  integrity_check?: { checked: number; missing: number; mismatch: number; unindexed: number; missing_assets?: number; source_mismatch?: number; unreadable?: number; checked_at: string } | null
   local_delivery?: {
-    live?: boolean; status?: "running" | "waiting" | "stopped" | "blocked" | "finished" | "unknown"
+    live?: boolean; status?: "running" | "waiting" | "stopped" | "blocked" | "paused" | "maintenance" | "migration_required" | "finished" | "unknown"
     source?: string; queued?: number; running?: number; failed?: number; historical_failed?: number
+    worker_state?: "running" | "heartbeat_only" | "stale" | "stopped" | "unknown"
+    failed_complete?: number; failed_excluded?: number; failed_incomplete?: number; failed_unverified?: number; paused?: number
     waiting_items?: number; member_checkpoints?: number; last_progress_at?: string | null; stall_suspected?: boolean
     current_title?: string | null; current_attachment?: string | null; parser?: string; actual_format?: string
     available: boolean; message?: string; updated_at?: string; stale?: boolean; stage?: string

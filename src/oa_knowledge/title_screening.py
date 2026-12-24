@@ -17,7 +17,7 @@ from pathlib import Path, PurePosixPath
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
-from oa_knowledge.db.engine import create_db_engine
+from oa_knowledge.db.engine import managed_engine, create_db_engine
 from oa_knowledge.db.models import (
     OAManifestItem, OperationJob, TitleScreeningDecision, TitleScreeningOverride,
     TitleScreeningPlan, TitleReviewEvidence, OAItem, ArchivedFile,
@@ -212,7 +212,7 @@ class TitleRules:
 
 
 class ScreeningContext:
-    def __init__(self, session: Session, plan: TitleScreeningPlan):
+    def __init__(self, session: Session, plan: TitleScreeningPlan, *, include_archive: bool = True):
         self.session, self.plan = session, plan
         self.rules = TitleRules(json.loads(plan.spec_json))
         self.decisions = {(record.oa_item_key, record.title_sha256): record for record in session.scalars(
@@ -221,7 +221,8 @@ class ScreeningContext:
         for event in session.scalars(select(TitleScreeningOverride).order_by(TitleScreeningOverride.id)):
             self.overrides[event.oa_item_key] = event
         from oa_knowledge.archive_classification import active_context as archive_context
-        self.archiving = archive_context(session)
+        # Deciding whether a row may be fetched requires no archive history.
+        self.archiving = archive_context(session) if include_archive else None
 
     def decision(self, row: OAManifestItem) -> dict:
         key = (row.oa_item_key, title_hash(row.title))
@@ -290,44 +291,44 @@ class ScreeningContext:
         return result
 
 
-def active_context(session: Session) -> ScreeningContext | None:
+def active_context(session: Session, *, include_archive: bool = True) -> ScreeningContext | None:
     plan = session.scalar(select(TitleScreeningPlan).where(TitleScreeningPlan.active.is_(True)))
-    return ScreeningContext(session, plan) if plan else None
+    return ScreeningContext(session, plan, include_archive=include_archive) if plan else None
+
+
+def attachment_excluded(session: Session, item) -> bool:
+    if item is None:
+        return False
+    manifest = session.scalar(select(OAManifestItem).where(OAManifestItem.oa_item_key == item.oa_item_key))
+    if manifest is None:
+        return False
+    plan = session.scalar(select(TitleScreeningPlan).where(TitleScreeningPlan.active.is_(True)))
+    excluded = manifest.processing_status == "skipped" or bool(manifest.matched_exclusion_keyword)
+    return excluded or bool(plan and TitleRules(json.loads(plan.spec_json)).evaluate(manifest)["action"] == "skip")
 
 
 def assert_attachment_eligible(session: Session, item) -> None:
     """Screen before reading an attachment, regardless of classification."""
-    if item is None:
-        return
-    manifest = session.scalar(select(OAManifestItem).where(OAManifestItem.oa_item_key == item.oa_item_key))
-    if manifest is None:
-        return
-    plan = session.scalar(select(TitleScreeningPlan).where(TitleScreeningPlan.active.is_(True)))
-    excluded = manifest.processing_status == "skipped" or bool(manifest.matched_exclusion_keyword)
-    if excluded or (plan and TitleRules(json.loads(plan.spec_json)).evaluate(manifest)["action"] == "skip"):
+    if attachment_excluded(session, item):
         raise ValueError("ATTACHMENT_EXCLUDED_BY_SCREENING")
 
 
-def editor_state(settings) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
+def editor_state(settings, *, engine=None) -> dict:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             plan = session.scalar(select(TitleScreeningPlan).where(TitleScreeningPlan.active.is_(True)))
             history = [{"id": row.id, "version": row.version, "active": row.active} for row in session.scalars(
                 select(TitleScreeningPlan).order_by(TitleScreeningPlan.id.desc()).limit(20))]
             return {"plan_id": plan.id if plan else None, "spec": json.loads(plan.spec_json) if plan else None, "history": history}
-    finally:
-        engine.dispose()
 
 
-def edit_rules(settings, base_plan_id: int, spec: dict, *, save: bool = False) -> dict:
+def edit_rules(settings, base_plan_id: int, spec: dict, *, save: bool = False, engine=None) -> dict:
     from datetime import datetime, timezone
     from uuid import uuid4
     validate_spec(spec)
     rules = TitleRules(spec)
-    engine = create_db_engine(settings.database_path)
-    try:
-        with Session(engine) as session:
+    with managed_engine(settings, engine) as connection_pool:
+        with Session(connection_pool) as session:
             if save:
                 session.execute(text("BEGIN IMMEDIATE")); assert_idle(session)
             context = active_context(session)
@@ -360,8 +361,6 @@ def edit_rules(settings, base_plan_id: int, spec: dict, *, save: bool = False) -
                 session.commit()
                 response.update(plan_id=plan.id, version=plan.version)
             return response
-    finally:
-        engine.dispose()
 
 
 def assert_idle(session: Session) -> None:
@@ -391,10 +390,9 @@ def import_spec(settings, spec_path: Path) -> int:
         engine.dispose()
 
 
-def set_active(settings, plan_id: int, enabled: bool = True) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
-        with Session(engine) as session:
+def set_active(settings, plan_id: int, enabled: bool = True, *, engine=None) -> dict:
+    with managed_engine(settings, engine) as connection_pool:
+        with Session(connection_pool) as session:
             session.execute(text("BEGIN IMMEDIATE")); assert_idle(session)
             plan = session.get(TitleScreeningPlan, plan_id)
             if plan is None:
@@ -407,14 +405,11 @@ def set_active(settings, plan_id: int, enabled: bool = True) -> dict:
             classify_manifest_rows(session, rows, effective_exclusion_keywords(session), settings.data_root)
             session.commit()
             return {"plan_id": plan_id, "active": enabled}
-    finally:
-        engine.dispose()
 
 
-def view(settings, *, action: str | None = None, query: str = "", page: int = 1, plan_id: int | None = None, category: str | None = None) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
-        with Session(engine) as session:
+def view(settings, *, action: str | None = None, query: str = "", page: int = 1, plan_id: int | None = None, category: str | None = None, engine=None) -> dict:
+    with managed_engine(settings, engine) as connection_pool:
+        with Session(connection_pool) as session:
             plan = session.get(TitleScreeningPlan, plan_id) if plan_id else session.scalar(
                 select(TitleScreeningPlan).order_by(TitleScreeningPlan.active.desc(), TitleScreeningPlan.id.desc()).limit(1))
             if plan is None:
@@ -440,20 +435,17 @@ def view(settings, *, action: str | None = None, query: str = "", page: int = 1,
                     "counts": dict(counts), "category_counts": dict(category_counts),
                     "classification_version": context.archiving.plan.version if context.archiving else None,
                     "total": total, "items": items[(page - 1) * 50:page * 50]}
-    finally:
-        engine.dispose()
 
 
-def override(settings, manifest_id: int, *, action: str, reason: str, folder: str | None = None) -> dict:
+def override(settings, manifest_id: int, *, action: str, reason: str, folder: str | None = None, engine=None) -> dict:
     if action not in {"skip", "download", "review", "inherit"} or len(reason.strip()) < 3:
         raise ValueError("请选择处理建议并填写至少三个字的依据")
     if folder:
         folder = validate_folder(folder)
         if folder.split("/", 1)[0] not in {"01_集团及成员机构", "02_外部机构", "03_刊物与学习资料", "01_本公司资料", "02_集团及成员企业", "03_外部机构来文", "04_刊物与学习资料"}:
             raise ValueError("正式目录须选择已核实机构或刊物；待确认路径不能确认为正式归档")
-    engine = create_db_engine(settings.database_path)
-    try:
-        with Session(engine) as session:
+    with managed_engine(settings, engine) as connection_pool:
+        with Session(connection_pool) as session:
             session.execute(text("BEGIN IMMEDIATE")); assert_idle(session)
             row = session.get(OAManifestItem, manifest_id)
             context = active_context(session)
@@ -485,8 +477,6 @@ def override(settings, manifest_id: int, *, action: str, reason: str, folder: st
             classify_manifest_rows(session, [row], (), settings.data_root)
             session.commit()
             return {"id": manifest_id, "action": action, "classification_confirmed": bool(folder)}
-    finally:
-        engine.dispose()
 
 
 def body_suggestion(session: Session, evidence: dict) -> dict:
@@ -526,10 +516,9 @@ def cached_body_evidence(session: Session, row: OAManifestItem, settings) -> dic
             "review_complete": False, "content_available": True, "warning": "复用已校验正文；已有文件记录不代表完整OA附件目录。"}
 
 
-def review_detail(settings, manifest_id: int) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
-        with Session(engine) as session:
+def review_detail(settings, manifest_id: int, *, engine=None) -> dict:
+    with managed_engine(settings, engine) as connection_pool:
+        with Session(connection_pool) as session:
             row = session.get(OAManifestItem, manifest_id)
             if row is None:
                 raise ValueError("事项不存在")
@@ -541,23 +530,20 @@ def review_detail(settings, manifest_id: int) -> dict:
                        "at": event.created_at.isoformat(), "previous": json.loads(event.previous_json)} for event in session.scalars(
                            select(TitleScreeningOverride).where(TitleScreeningOverride.oa_item_key == row.oa_item_key).order_by(TitleScreeningOverride.id))]
             return {"id": manifest_id, "evidence": payload, "history": events}
-    finally:
-        engine.dispose()
 
 
-def publish_confirmed_index(settings) -> dict:
+def publish_confirmed_index(settings, *, engine=None) -> dict:
     """Build local reference indexes, preserving canonical originals in place."""
     from oa_knowledge.archive.writer import atomic_write_bytes
     from uuid import uuid4
-    engine = create_db_engine(settings.database_path)
     base = settings.data_root / "runtime" / "organization-index"
     run = "run-" + uuid4().hex[:12]
     root = base / run
     if not root.resolve().is_relative_to(settings.data_root.resolve()):
         raise ValueError("归档索引目录越出资料库")
     count = 0
-    try:
-        with Session(engine) as session:
+    with managed_engine(settings, engine) as connection_pool:
+        with Session(connection_pool) as session:
             session.execute(text("BEGIN IMMEDIATE")); assert_idle(session)
             context = active_context(session)
             if context is None:
@@ -581,18 +567,15 @@ def publish_confirmed_index(settings) -> dict:
             session.commit()
         atomic_write_bytes(json.dumps({"run": run, "confirmed_indexes": count}).encode("utf-8"), base, "current.json")
         return {"confirmed_indexes": count, "relpath": f"runtime/organization-index/{run}", "originals_moved": 0}
-    finally:
-        engine.dispose()
 
 
-def export_csv(settings) -> bytes:
-    engine = create_db_engine(settings.database_path)
+def export_csv(settings, *, engine=None) -> bytes:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
     writer.writerow(("事项ID", "原标题", "发起人", "发起时间", "处理时间", "下载建议", "规则版本", "规则编号", "依据", "判断来源", "机构候选", "机构判断依据",
                      "分类状态", "候选归档路径", "人工意见", "原件状态", "现有原件目录", "附件数量", "主题", "刊物", "敏感标记", "归档类别", "归档机构", "归档刊物系列", "归档年份", "分类规则版本", "分类规则编号", "映射编号", "分类依据", "分类来源", "需确认", "主题或多来源归集", "来源机构", "来源核实", "来源证据等级", "来源关系", "来源标题段", "人工候选类别"))
-    try:
-        with Session(engine) as session:
+    with managed_engine(settings, engine) as connection_pool:
+        with Session(connection_pool) as session:
             plan = session.scalar(select(TitleScreeningPlan).order_by(TitleScreeningPlan.active.desc(), TitleScreeningPlan.id.desc()).limit(1))
             if plan:
                 context = ScreeningContext(session, plan)
@@ -608,5 +591,3 @@ def export_csv(settings) -> bytes:
                         "；".join(result.get("source_organizations", [])), *[result.get(key, "") for key in ("source_organization_verified", "source_evidence_level", "source_relationship", "source_heading", "suggested_category_id")]))
                 session.commit()
         return stream.getvalue().encode("utf-8-sig")
-    finally:
-        engine.dispose()

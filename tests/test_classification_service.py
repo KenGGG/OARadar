@@ -668,6 +668,12 @@ def test_refine_current_dossier_reuses_the_same_run_and_is_idempotent(
     assert first.content_origin == "internal"
     assert first.business_category == "04_财务资金与融资"
 
+    updated_config = config.model_copy(update={"issuer_aliases": {**config.issuer_aliases, "合成别名": "合成机构"}})
+    updated_service = ClassificationService(factory, updated_config)
+    refreshed = updated_service.refine_current_dossier(key, settings)
+    assert refreshed.supersedes_decision_id == first.id
+    assert updated_service.refine_current_dossier(key, settings).id == refreshed.id
+
 
 def test_review_decision_is_reconsidered_when_evidence_changes(factory, config, config_file):
     key = "done:changed-evidence"

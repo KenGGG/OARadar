@@ -5,6 +5,7 @@
 __pycache__/
 .pytest_cache/
 .test-tmp*/
+/.audit-test-*/
 .coverage
 .ruff_cache/
 *.py[cod]
@@ -30,6 +31,7 @@ oa.html
 *.db
 *.db-shm
 *.db-wal
+*.db-journal
 *.sqlite*
 *.log
 .env
@@ -39,9 +41,12 @@ config.yaml
 browser-profile/
 browser-profile*/
 **/Login Data
+**/Cookies
+**/Cookies-journal
 **/Login Data-journal
 **/Local State
 runtime/
 logs/
 codebuddy/
 vault/
+.mypy_cache/

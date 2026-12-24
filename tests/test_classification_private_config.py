@@ -73,6 +73,53 @@ def _write_private_config(
     return root
 
 
+def test_review_rules_merge_idempotently_and_change_fingerprint(tmp_path):
+    import re
+    from oa_knowledge.classification.private_config import save_review_rule
+
+    root = _write_private_config(tmp_path / "classification")
+    original = load_private_classification_config(root)
+    issuer = "Synthetic Records Authority"
+    save_review_rule(root, "issuer_alias", "Synthetic Seal", issuer)
+    save_review_rule(root, "document_prefix", "合成发", issuer)
+    learned = load_private_classification_config(root)
+    assert original.config_sha256 != learned.config_sha256
+    assert learned.config.issuer_aliases["Synthetic Seal"] == issuer
+    assert any(re.fullmatch(rule.pattern, "合成发〔2026〕8号") for rule in learned.config.document_number_issuers)
+    save_review_rule(root, "document_prefix", "合成发", issuer)
+    with pytest.raises(ValueError):
+        save_review_rule(root, "issuer_alias", "Synthetic Seal", "Other Synthetic Authority")
+    assert load_private_classification_config(root).config_sha256 == learned.config_sha256
+
+
+def test_simultaneous_reviews_preserve_both_rules(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from sqlalchemy.orm import Session
+    from oa_knowledge.classification.private_config import save_review_rule
+    from oa_knowledge.db.engine import begin_immediate, create_db_engine
+
+    root = _write_private_config(tmp_path / "classification")
+    engine = create_db_engine(tmp_path / "review.db")
+    ready = Barrier(2)
+    aliases = ["Synthetic Seal A", "Synthetic Seal B"]
+    issuer = "Synthetic Records Authority"
+
+    def submit(alias):
+        with Session(engine) as session:
+            ready.wait(timeout=10)
+            begin_immediate(session)
+            save_review_rule(root, "issuer_alias", alias, issuer)
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(submit, aliases))
+        learned = load_private_classification_config(root).config.issuer_aliases
+        assert all(learned.get(alias) == issuer for alias in aliases)
+    finally:
+        engine.dispose()
+
+
 def test_loads_all_four_strict_schemas_and_preserves_unknown_role(tmp_path: Path) -> None:
     root = _write_private_config(tmp_path / "classification")
 
@@ -259,7 +306,12 @@ def test_rejects_symlink_that_escapes_the_private_root(tmp_path: Path) -> None:
     outside.write_text(REQUIRED_FILES["issuer_aliases.yaml"].lstrip(), encoding="utf-8")
     outside.chmod(0o600)
     (root / "issuer_aliases.yaml").unlink()
-    (root / "issuer_aliases.yaml").symlink_to(outside)
+    try:
+        (root / "issuer_aliases.yaml").symlink_to(outside)
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 1314:
+            pytest.skip('Windows user lacks symlink creation privilege')
+        raise
 
     with pytest.raises(PrivateConfigError, match=r"issuer_aliases.yaml.*symlink"):
         load_private_classification_config(root)
@@ -646,7 +698,12 @@ def test_classification_private_directory_is_the_only_settings_entry(monkeypatch
 def test_settings_preserves_root_symlink_for_loader_rejection(monkeypatch, tmp_path: Path) -> None:
     target = _write_private_config(tmp_path / "classification-target")
     configured = tmp_path / "classification-link"
-    configured.symlink_to(target, target_is_directory=True)
+    try:
+        configured.symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 1314:
+            pytest.skip('Windows user lacks symlink creation privilege')
+        raise
     monkeypatch.setenv("OA_CLASSIFICATION_PRIVATE_DIR", str(configured))
 
     settings = load_settings()

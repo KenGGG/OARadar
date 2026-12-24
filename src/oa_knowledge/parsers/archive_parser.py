@@ -1,6 +1,6 @@
 """Convert archive member bodies locally without extracting archive paths."""
 from __future__ import annotations
-import os,re,json,shutil,subprocess,zipfile,hashlib
+import re,json,shutil,subprocess,zipfile,hashlib
 from pathlib import Path,PurePosixPath
 from urllib.parse import quote,unquote
 from dataclasses import asdict

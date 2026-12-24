@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 
-from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func as sa_func, text
+from sqlalchemy import event, Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 
@@ -42,9 +42,19 @@ class OAItem(Base):
     files: Mapped[list[ArchivedFile]] = relationship(back_populates="item", cascade="all, delete-orphan")
 
 
+class ItemDeliveryProjection(Base):
+    __tablename__ = "item_delivery_projection"
+    oa_item_key: Mapped[str] = mapped_column(String, primary_key=True)
+    status: Mapped[str] = mapped_column(String, nullable=False, index=True)
+    search_policy: Mapped[str | None] = mapped_column(String)
+    search_visible: Mapped[bool | None] = mapped_column(Boolean)
+    facts_json: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class OAManifestItem(Base):
     """Canonical, deduplicated snapshot of every row in OA's Done list."""
     __tablename__ = "oa_manifest_items"
+    __table_args__ = (Index("ix_oa_manifest_items_status", "processing_status"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     oa_item_key: Mapped[str] = mapped_column(String, unique=True, nullable=False)
     workitem_id_text: Mapped[str | None] = mapped_column(String)
@@ -147,7 +157,12 @@ class OAManifestSync(Base):
 
 class ArchivedFile(Base):
     __tablename__ = "files"
-    __table_args__ = (UniqueConstraint("oa_item_id", "attachment_key", "file_role"),)
+    __table_args__ = (
+        UniqueConstraint("oa_item_id", "attachment_key", "file_role"),
+        CheckConstraint("depth >= 1 AND depth <= 10", name="ck_files_depth_1_10"),
+        Index("ix_files_oa_item_id", "oa_item_id"),
+        Index("ix_files_oa_item_role_status", "oa_item_id", "file_role", "download_status"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     oa_item_id: Mapped[int] = mapped_column(ForeignKey("oa_items.id", ondelete="CASCADE"), nullable=False)
     parent_file_id: Mapped[int | None] = mapped_column(ForeignKey("files.id", ondelete="SET NULL"))
@@ -167,10 +182,6 @@ class ArchivedFile(Base):
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     parse_jobs: Mapped[list[ParseJob]] = relationship(back_populates="file")
     item: Mapped[OAItem] = relationship(back_populates="files")
-    __table_args__ = (
-        UniqueConstraint("oa_item_id", "attachment_key", "file_role"),
-        CheckConstraint("depth >= 1 AND depth <= 10", name="ck_files_depth_1_10"),
-    )
 
 
 class Run(Base):
@@ -282,6 +293,7 @@ class BatchItem(Base):
 
 class ParseJob(Base):
     __tablename__ = "parse_jobs"
+    __table_args__ = (Index("ix_parse_jobs_file_id", "file_id"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     file_id: Mapped[int] = mapped_column(ForeignKey("files.id", ondelete="CASCADE"), nullable=False)
     engine: Mapped[str] = mapped_column(String, nullable=False)
@@ -591,6 +603,8 @@ class MarkdownExport(Base):
             "uq_markdown_export_item_index_schema", "oa_item_id", "schema_version",
             unique=True, sqlite_where=text("document_kind = 'item_index'"),
         ),
+        Index("ix_markdown_exports_source_file_id", "source_file_id"),
+        Index("ix_markdown_exports_status_kind", "document_kind", "status"),
     )
     id: Mapped[int] = mapped_column(primary_key=True)
     source_file_id: Mapped[int | None] = mapped_column(ForeignKey("files.id", ondelete="SET NULL"))
@@ -618,7 +632,10 @@ class MarkdownExport(Base):
 
 class MarkdownTask(Base):
     __tablename__ = "markdown_tasks"
-    __table_args__ = (UniqueConstraint("source_file_id", "schema_version", name="uq_markdown_tasks_source_schema"),)
+    __table_args__ = (
+        UniqueConstraint("source_file_id", "schema_version", name="uq_markdown_tasks_source_schema"),
+        Index("ix_markdown_tasks_source_file_id", "source_file_id"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True)
     source_file_id: Mapped[int] = mapped_column(ForeignKey("files.id", ondelete="CASCADE"), nullable=False)
     schema_version: Mapped[str] = mapped_column(String(40), nullable=False)
@@ -1052,6 +1069,7 @@ class PipelineRun(Base):
 
 class PipelineTask(Base):
     __tablename__ = "pipeline_tasks"
+    __table_args__ = (Index("ix_pipeline_tasks_item_stage", "logical_item_key", "stage", "id"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     run_id: Mapped[int | None] = mapped_column(ForeignKey("pipeline_runs.id", ondelete="SET NULL"))
     queue_name: Mapped[str] = mapped_column(String(40), nullable=False)
@@ -1091,6 +1109,7 @@ class PipelineEvent(Base):
 
 class NotificationDelivery(Base):
     __tablename__ = "notification_deliveries"
+    __table_args__ = (Index("ix_notification_deliveries_logical_status", "logical_item_id", "status"),)
     id: Mapped[int] = mapped_column(primary_key=True)
     logical_item_id: Mapped[int | None] = mapped_column(ForeignKey("logical_items.id", ondelete="SET NULL"))
     snapshot_id: Mapped[int | None] = mapped_column(ForeignKey("item_snapshots.id", ondelete="SET NULL"))
@@ -1183,3 +1202,12 @@ class CleanupItem(Base):
     error_code: Mapped[str | None] = mapped_column(String(80))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+
+@event.listens_for(Base.metadata, "after_create")
+def _install_delivery_projection_triggers(metadata, connection, *, tables, **kwargs):
+    if connection.dialect.name != "sqlite" or ItemDeliveryProjection.__table__ not in tables:
+        return
+    from oa_knowledge.db.delivery_projection_schema import invalidation_triggers
+    for ddl in invalidation_triggers():
+        connection.exec_driver_sql(ddl)

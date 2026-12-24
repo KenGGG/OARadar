@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react"
 import { ChevronRight, Download, Search } from "lucide-react"
 import type { SimpleDoneFilter, SimpleDoneItem, SimpleDoneState, SimpleDonePage } from "../types/simple-status"
-import { time } from "../App"
+import { time } from "../components/shared"
 import { WorkflowDrawer } from "./WorkflowDrawer"
 import { ManagementFilters } from "../components/ManagementFilters"
 
@@ -42,7 +42,7 @@ export function SimpleDoneView({ rows, total, metrics, page, setPage, query, set
   resultsPending?: boolean
   onReturn?: () => void
   returnLabel?: string
-  selectedId: number | null
+  selectedId: number | string | null
   onSelect: (id: number | null) => void
   refresh: () => Promise<void>
   onCollection: () => void
@@ -90,11 +90,11 @@ export function SimpleDoneView({ rows, total, metrics, page, setPage, query, set
       <div className="metric"><span>已验证附件</span><strong>{metrics.verified_attachments.toLocaleString()}</strong></div>
     </div>
     <nav className="workflow-steps" aria-label="原件相关环节">
-      <button onClick={onCollection}>OA 采集</button>
-      <button onClick={onScreening}>附件筛选</button>
+      <button type="button" onClick={onCollection}>OA 采集</button>
+      <button type="button" onClick={onScreening}>附件筛选</button>
     </nav>
     <div className="section-toolbar"><div><h2>已办资料</h2><p>查看已办原件的归档与校验结果，Markdown 交付单独追踪。</p></div>
-      <button className="export-button" disabled={resultsPending} onClick={exportCsv}><Download size={16}/>导出 CSV</button>
+      <button type="button" className="export-button" disabled={resultsPending} onClick={exportCsv}><Download size={16}/>导出 CSV</button>
     </div>
     <div className="filter-row">
       <label className="search"><Search size={17}/><input aria-label="搜索已办事项" value={query} onChange={e => setQuery(e.target.value)} placeholder="搜索事项标题"/></label>
@@ -115,8 +115,8 @@ export function SimpleDoneView({ rows, total, metrics, page, setPage, query, set
       <th aria-label="操作"/>
     </tr></thead><tbody>
       {rows.map(row => (
-        <tr key={row.id} onClick={() => onSelect(row.id)}>
-          <td className="title-cell"><button className="row-open" onClick={event => { event.stopPropagation(); onSelect(row.id) }}><strong>{row.title}</strong><span className="sr-only">，查看原件详情</span><small className="mobile-row-status">{row.simple_status_label}</small></button></td>
+        <tr key={row.id} className="item-row">
+          <td className="title-cell"><button type="button" className="row-open" onClick={() => onSelect(row.id)}><strong>{row.title}</strong><span className="sr-only">，查看原件详情</span><small className="mobile-row-status">{row.simple_status_label}</small></button></td>
           <td>{row.sender || "-"}</td>
           <td className="nowrap">{time(row.initiated_at)}</td>
           <td className="nowrap">{row.completed_at ? time(row.completed_at) : row.completed_at_text || "-"}</td>
@@ -129,7 +129,7 @@ export function SimpleDoneView({ rows, total, metrics, page, setPage, query, set
       {!rows.length && <tr><td colSpan={8} className="empty">没有符合条件的已办资料</td></tr>}
     </tbody></table></div>
     <div className="pagination">
-      <button disabled={page <= 1} onClick={() => goToPage(page - 1)}>上一页</button>
+      <button type="button" disabled={page <= 1} onClick={() => goToPage(page - 1)}>上一页</button>
       <span>第 {page}/{pages} 页 · 共 {total.toLocaleString()} 项</span>
       <label className="page-jump">
         <span>前往</span>
@@ -138,9 +138,9 @@ export function SimpleDoneView({ rows, total, metrics, page, setPage, query, set
           onKeyDown={event => event.key === "Enter" && submitPageJump()}/>
         <span>页</span>
       </label>
-      <button onClick={submitPageJump}>跳转</button>
-      <button disabled={page >= pages} onClick={() => goToPage(pages)}>末页</button>
-      <button disabled={page >= pages} onClick={() => goToPage(page + 1)}>下一页</button>
+      <button type="button" onClick={submitPageJump}>跳转</button>
+      <button type="button" disabled={page >= pages} onClick={() => goToPage(pages)}>末页</button>
+      <button type="button" disabled={page >= pages} onClick={() => goToPage(page + 1)}>下一页</button>
     </div>
     </>}
     {selectedId !== null && <WorkflowDrawer key={selectedId} kind="done" id={selectedId} close={() => onSelect(null)} refresh={refresh} onRelated={onMarkdown} onReturn={onReturn} returnLabel={returnLabel}/>}

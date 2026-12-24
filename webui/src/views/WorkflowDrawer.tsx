@@ -1,7 +1,8 @@
+import { DetailDrawer } from "../components/DetailDrawer"
 import { api, postApi } from "../lib/api"
-import { useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { ArrowLeft, X } from "lucide-react"
-import { time, size } from "../App"
+import { time, size } from "../components/shared"
 import { MarkdownPreview } from "./MarkdownPreview"
 import { ClassificationEditor } from "./ClassificationEditor"
 import { pollDelay } from "../lib/polling"
@@ -11,40 +12,39 @@ type Detail = {
   recovery?: { stage: string; reason: string | null; next_step: string }
   source_type?: string; internal_category?: string | null; external_issuer?: string | null
   id: number | null; manifest_id: number | null; title: string; archive_status?: string; archive_error?: string | null; failure_stage?: string | null
-  no_attachment_confirmed?: boolean; delivery: Delivery | null; delivery_status?: string; can_retry?: boolean; can_retry_archive?: boolean; retry_blocked_reason?: string | null
+  no_attachment_confirmed?: boolean; delivery: Delivery | null; delivery_status?: string; can_retry?: boolean; publication_blocked?: boolean; can_retry_archive?: boolean; retry_blocked_reason?: string | null
   files: { id: number; name: string; role: string; status: string; markdown_status?: string | null; size_bytes: number | null; sha256: string | null; verified_at: string | null; download_url: string | null }[]
-  documents: { id: number; name: string; kind: string; relpath: string; status: string; engine: string; error_code: string | null; error: string | null; generated_at: string | null }[]
+  documents: { id: number | string; name: string; kind: string; relpath: string; status: string; verification_issue?: string | null; engine: string; error_code: string | null; error: string | null; generated_at: string | null }[]
   tasks: { id: number; stage: string; status: string; error: string | null; error_code: string | null; attempts: number; next_retry_at: string | null; updated_at: string | null }[]
 }
 const LABELS: Record<string, string> = { downloaded: "原件已验证", no_attachment: "无附件", download_failed: "归档失败", partial: "部分完成", auth_required: "需要登录 OA", depth_limit_reached: "达到层级上限，需人工核对", discovered: "等待归档", pending_download: "等待下载", processing: "处理中", scanning: "扫描中", skipped: "已排除", verified: "已验证", success: "已生成", failed: "失败", queued: "已排队", pending: "待处理", completed: "已完成", running: "处理中", classified: "已分类", needs_review: "待复核", excluded: "已排除", unknown: "尚未分类", unsupported: "不支持转换", attachment_inventory: "核对附件", parse: "转换正文", source_publish: "生成 Markdown", classify: "分类", index_publish: "核对附件交付", archive_verify: "校验原件", done_capture_and_archive: "采集原件" }
 export const workflowLabel = (value: string) => LABELS[value] || "状态待确认"
 
-export function WorkflowDrawer({ kind, id, close, refresh, onRelated, onReturn, returnLabel }: { kind: "done" | "markdown"; id: number; close: () => void; refresh: () => Promise<void>; onRelated: (id: number) => void; onReturn?: () => void; returnLabel?: string }) {
+export function WorkflowDrawer({ kind, id, close, refresh, onRelated, onReturn, returnLabel }: { kind: "done" | "markdown"; id: number | string; close: () => void; refresh: () => Promise<void>; onRelated: (id: number) => void; onReturn?: () => void; returnLabel?: string }) {
   const [detail, setDetail] = useState<Detail | null>(null)
   const [error, setError] = useState("")
   const [feedback, setFeedback] = useState<{ text: string; failed?: boolean } | null>(null)
   const [busy, setBusy] = useState(false)
-  const [preview, setPreview] = useState<{ id: number; content?: { text: string; truncated: boolean }; error?: string } | null>(null)
+  const [preview, setPreview] = useState<{ id: number | string; content?: { text: string; truncated: boolean }; error?: string } | null>(null)
   const previewVersion = useRef(0)
   const previewHeading = useRef<HTMLHeadingElement>(null)
   const previewTrigger = useRef<HTMLButtonElement | null>(null)
-  const ref = useRef<HTMLElement>(null)
-  const closeRef = useRef(close); closeRef.current = close
   const serial = useRef(0)
   const failures = useRef(0)
-  const inFlight = useRef(false)
+  const inFlight = useRef<AbortController | null>(null)
   const active = useRef(true)
   const [showSource, setShowSource] = useState(false)
-  async function load() {
+  const load = useCallback(async () => {
     if (inFlight.current) return
-    inFlight.current = true
+    const controller = new AbortController()
+    inFlight.current = controller
     const version = ++serial.current
     try {
-      const result = await api<Detail>(kind === "done" ? `/api/done-archives/${id}` : `/api/markdown-outputs/items/${id}`)
+      const result = await api<Detail>(kind === "done" ? `/api/done-archives/${id}` : `/api/markdown-outputs/items/${id}`, controller.signal)
       if (version === serial.current) { setDetail(result); setError(""); failures.current = 0; active.current = result.tasks.some(task => ["queued", "local_queued", "running"].includes(task.status)) }
     } catch (reason) { if (version === serial.current) { failures.current++; setError(reason instanceof Error ? reason.message : "读取详情失败") } }
-    finally { inFlight.current = false }
-  }
+    finally { if (inFlight.current === controller) inFlight.current = null }
+  }, [kind, id])
   useEffect(() => {
     let disposed = false
     let timer: number
@@ -53,25 +53,8 @@ export function WorkflowDrawer({ kind, id, close, refresh, onRelated, onReturn, 
       if (!disposed) timer = window.setTimeout(() => void tick(), pollDelay(active.current, failures.current))
     }
     void tick()
-    return () => { disposed = true; serial.current++; window.clearTimeout(timer) }
-  }, [kind, id])
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null
-    const overflow = document.body.style.overflow
-    document.body.style.overflow = "hidden"
-    ref.current?.focus()
-    const key = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closeRef.current()
-      if (event.key === "Tab") {
-        const controls = Array.from(ref.current?.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex="0"]') || []).filter(control => control.getClientRects().length > 0)
-        const first = controls[0], last = controls[controls.length - 1]
-        if (event.shiftKey && (document.activeElement === first || document.activeElement === ref.current)) { event.preventDefault(); last?.focus() }
-        else if (!event.shiftKey && (document.activeElement === last || document.activeElement === ref.current)) { event.preventDefault(); first?.focus() }
-      }
-    }
-    document.addEventListener("keydown", key)
-    return () => { document.body.style.overflow = overflow; document.removeEventListener("keydown", key); previous?.focus() }
-  }, [])
+    return () => { disposed = true; serial.current++; inFlight.current?.abort(); inFlight.current = null; window.clearTimeout(timer) }
+  }, [load])
   async function retry() {
     if (!detail || busy) return
     setBusy(true); setFeedback(null)
@@ -90,7 +73,7 @@ export function WorkflowDrawer({ kind, id, close, refresh, onRelated, onReturn, 
     setPreview(null)
     previewTrigger.current?.focus()
   }
-  async function showPreview(exportId: number, trigger?: HTMLButtonElement) {
+  async function showPreview(exportId: number | string, trigger?: HTMLButtonElement) {
     if (trigger) previewTrigger.current = trigger
     const version = ++previewVersion.current
     setPreview({ id: exportId })
@@ -102,15 +85,14 @@ export function WorkflowDrawer({ kind, id, close, refresh, onRelated, onReturn, 
       if (version === previewVersion.current) setPreview({ id: exportId, error: reason instanceof Error ? reason.message : "预览失败" })
     }
   }
-  const unfinished = detail?.files.filter(file => file.markdown_status && file.markdown_status !== "已生成 Markdown") ?? []
-  return <div className="drawer-layer">
-    <button className="drawer-scrim" aria-label="关闭详情" onClick={close}/>
-    <aside className="drawer workflow-drawer" role="dialog" aria-modal="true" aria-label={kind === "done" ? "原件归档详情" : "Markdown 交付详情"} tabIndex={-1} ref={ref}>
-      <header><div><small>{kind === "done" ? "原件归档" : "Markdown 交付"}</small><h2>{detail?.title || "正在读取详情"}</h2></div><button className="icon-button" title="关闭" onClick={close}><X size={18}/></button></header>
+  const unfinished = detail?.files.filter(file => file.markdown_status && !file.markdown_status.startsWith("已生成 Markdown")) ?? []
+  const relatedId = kind === "done" ? detail?.id : detail?.manifest_id
+  return <DetailDrawer wide title={kind === "done" ? "原件归档详情" : "Markdown 交付详情"} close={close}>
+      <header><div><small>{kind === "done" ? "原件归档" : "Markdown 交付"}</small><h2>{detail?.title || "正在读取详情"}</h2></div><button type="button" className="icon-button" title="关闭" onClick={close}><X size={18}/></button></header>
       <div className="drawer-body">
-        {onReturn && <button className="simple-link" onClick={onReturn}><ArrowLeft size={16}/> {returnLabel}</button>}
-        {error && <div className="error-banner" role="alert"><span>{error}</span><button onClick={() => void load()}>重试读取详情</button></div>}
-        {!detail && !error && <p role="status">正在读取事项详情…</p>}
+        {onReturn && <button type="button" className="simple-link" onClick={onReturn}><ArrowLeft size={16}/> {returnLabel}</button>}
+        {error && <div className="error-banner" role="alert"><span>{error}</span><button type="button" onClick={() => void load()}>重试读取详情</button></div>}
+        {!detail && !error && <p><output>正在读取事项详情…</output></p>}
         {feedback && <p className={feedback.failed ? "error-banner" : "settings-message"} role={feedback.failed ? "alert" : "status"}>{feedback.text}</p>}
         {detail && <>
           <div className="detail-grid">
@@ -130,10 +112,10 @@ export function WorkflowDrawer({ kind, id, close, refresh, onRelated, onReturn, 
             </div>)}
           </section>}
           <div className="workflow-actions">
-            {(kind === "done" ? detail.can_retry_archive : detail.can_retry) && <button disabled={busy || !!error} onClick={() => void retry()}>{busy ? "正在提交…" : kind === "done" ? "重试归档" : detail.delivery?.status === "complete" ? "重新生成本地交付" : "重试本地交付"}</button>}
-            {(kind === "done" ? detail.id : detail.manifest_id) != null && <button onClick={() => onRelated((kind === "done" ? detail.id : detail.manifest_id)!)}>{kind === "done" ? "查看 Markdown 交付" : "查看原件归档"}</button>}
+            {(kind === "done" ? detail.can_retry_archive : detail.can_retry) && <button type="button" disabled={busy || !!error} onClick={() => void retry()}>{busy ? "正在提交…" : kind === "done" ? "重试归档" : detail.delivery?.status === "complete" ? "重新生成本地交付" : "重试本地交付"}</button>}
+            {relatedId != null && <button type="button" onClick={() => onRelated(relatedId)}>{kind === "done" ? "查看 Markdown 交付" : "查看原件归档"}</button>}
           </div>
-          {kind === "markdown" && detail.id !== null && detail.delivery?.classification_status !== "excluded" && <ClassificationEditor itemId={detail.id} sourceType={detail.source_type || "unknown"} category={detail.internal_category || null} issuer={detail.external_issuer || null} onSaved={async () => { await load(); await refresh() }}/>}
+          {kind === "markdown" && detail.id !== null && !detail.publication_blocked && detail.delivery?.classification_status !== "excluded" && <ClassificationEditor itemId={id} sourceType={detail.source_type || "unknown"} category={detail.internal_category || null} issuer={detail.external_issuer || null} onSaved={async () => { await load(); await refresh() }}/>}
           {kind === "markdown" && detail.retry_blocked_reason && <p>{detail.retry_blocked_reason}</p>}
           {kind === "done" ? <>
             <h3>原件清单</h3>
@@ -148,21 +130,22 @@ export function WorkflowDrawer({ kind, id, close, refresh, onRelated, onReturn, 
             <h3>输出文件</h3>
             {detail.documents.map(doc => <div key={doc.id}>
               <div className="evidence-row">
-                <strong>{doc.name}</strong><span>{workflowLabel(doc.status)}</span><details className="document-technical"><summary>文件路径与引擎</summary><small>{doc.relpath} · {doc.engine}</small></details>
+                <strong>{doc.name}</strong><span>{doc.verification_issue ? "交付记录 · " : ""}{workflowLabel(doc.status)}</span>{doc.verification_issue && <p className="bad-text">{doc.verification_issue}</p>}<details className="document-technical"><summary>文件路径与引擎</summary><small>{doc.relpath} · {doc.engine}</small></details>
                 {doc.error && <p>{doc.error}</p>}
                 {doc.status === "success" && <div className="workflow-actions">
-                  <button aria-expanded={preview?.id === doc.id} onClick={event => preview?.id === doc.id ? closePreview() : void showPreview(doc.id, event.currentTarget)}>预览 {doc.kind === "item_index" ? "索引" : "正文"}</button>
+                  <button type="button" aria-expanded={preview?.id === doc.id} onClick={event => preview?.id === doc.id ? closePreview() : void showPreview(doc.id, event.currentTarget)}>预览 {doc.kind === "item_index" ? "索引" : "正文"}</button>
                   <a href={`/api/markdown-outputs/documents/${doc.id}/download`}>下载 Markdown</a>
                 </div>}
               </div>
               {preview?.id === doc.id && <section className="evidence-row" aria-label="Markdown 预览">
                 <h3 tabIndex={-1} ref={previewHeading}>Markdown 预览</h3>
                 <div className="workflow-actions">
-                  <button onClick={closePreview}>收起预览</button>
-                  {preview.content && <button onClick={() => setShowSource(value => !value)}>{showSource ? "阅读视图" : "查看源码"}</button>}
+                  <button type="button" onClick={closePreview}>收起预览</button>
+                  {(preview.content?.text.trim() || preview.content?.truncated) && <button type="button" onClick={() => setShowSource(value => !value)}>{showSource ? "阅读视图" : "查看源码"}</button>}
                 </div>
-                {preview.error ? <p role="alert">{preview.error} <button onClick={() => { previewHeading.current?.focus(); void showPreview(doc.id) }}>重试预览</button></p>
-                  : !preview.content ? <p role="status">正在读取 Markdown…</p>
+                {preview.error ? <p role="alert">{preview.error} <button type="button" onClick={() => { previewHeading.current?.focus(); void showPreview(doc.id) }}>重试预览</button></p>
+                  : !preview.content ? <p><output>正在读取 Markdown…</output></p>
+                  : !preview.content.text.trim() && !preview.content.truncated ? <p><output>此 Markdown 文件没有正文。</output></p>
                   : <>
                     {preview.content.truncated && <p>仅显示前 200,000 字符，可下载完整文件。</p>}
                     {showSource ? <pre className="markdown-preview">{preview.content.text}</pre> : <MarkdownPreview text={preview.content.text}/>}
@@ -174,6 +157,5 @@ export function WorkflowDrawer({ kind, id, close, refresh, onRelated, onReturn, 
           <details className="drawer-history"><summary>处理记录 ({detail.tasks.length})</summary>{detail.tasks.map(task => <div className="evidence-row" key={task.id}><strong>{workflowLabel(task.stage)} · {workflowLabel(task.status)}</strong><small>最近更新：{time(task.updated_at)} · 已尝试 {task.attempts} 次</small>{task.error && <p>{task.error}</p>}{task.next_retry_at && <small>下次重试：{time(task.next_retry_at)}</small>}</div>)}{!detail.tasks.length && <p>暂无处理任务。</p>}</details>
         </>}
       </div>
-    </aside>
-  </div>
+  </DetailDrawer>
 }

@@ -15,8 +15,13 @@ from test_library_review_evidence import add_preview
         '## 合成合同修订稿\n甲方：合成租赁\n乙方：外部企业',
     ),
     (
+        '关于合成采购合同修订征求意见的通知',
+        '各位领导：合成采购部于5月6日将业务合同征求意见稿发至各位主要领导群，烦请各位领导于5月9日前尽快反馈，集中讨论后确定合同版本。',
+        '## 合成采购合同\n采购方：合成租赁\n乙方：合成供应商',
+    ),
+    (
         '原始权益人-合成专项计划跟踪评级反馈事项',
-        '我部协同运营管理部收集资料，现重新上传提供至运营管理部同事。\n业务一部：合成人',
+        '我部协同合成行政部收集资料，现重新上传提供至合成行政部同事。\n合成项目部：合成人',
         '# 合成租赁 信用评级资料清单\n## 致:合成租赁\n答:有，详见我司提供的附件。',
     ),
     (
@@ -25,29 +30,29 @@ from test_library_review_evidence import add_preview
         '| 序号 | 科目名称 | 资料清单 | 备注 | 是否提供 |\n| 1 | 货币资金 | 2025年11-12月银行对账单以及余额调节表 |',
     ),
     (
-        '合成项目售后回租项目转入资金用途说明1228',
+        '合成项目售后回租项目转入款项用途说明1228',
         '2025年12月28日，合成集团转入5万元，其中一部分用于支付第7期租金，剩余用于补足风险金。',
         '合成集团 12 月 28 日，分 2 笔转入 5 万元。\n<table><tr><td>收款人</td><td>户名</td><td>合成租赁</td></tr></table>',
     ),
     (
-        '示例工作登记表',
-        '为做好2025年全面预算编制工作，请各部门认真填写各项预算数据并发合成财务部汇总，各部门预算需经分管领导审批后再上报。',
+        '关于2096年预算的编制工作',
+        '为做好2096年全面预算编制工作，请各部门认真填写各项预算数据并发合成预算部统一汇总，各部门预算需经分管领导审批后再上报。',
         '| 预算资产负债表 |\n| 编制单位：合成租赁 |',
     ),
     (
-        '示例财务风险分析会材料',
-        '会议名称：预算目标及财务风险防控专题会。由合成乙部提供上述内容，由金融市场部补充上述内容，由组织人事部补充上述内容。',
+        '预算目标及财会风险防控专题会提供资料',
+        '会议名称：预算目标及财会风险防控专题会。由企划部提供上述内容，由金融市场部补充上述内容，由组织人事部补充上述内容。',
         '**业务措施**\n我司将全力配合集团战略定位。\n重点布局分布式光伏。',
     ),
     (
-        '关于开展示例工作复核的通知',
-        '根据《关于开展示例单位经营统计的通知》要求，运营管理部针对公司经营自查内容按各部门细化。\n运营管理部\n2024年3月5日',
-        '各部门经营自查内容清单\n公司业务台账由运营管理部核对。',
+        '关于公司开展资料自查各部门工作内容清单',
+        '根据《关于成立公司资料自查工作小组的通知》要求，运营管理部针对公司资料自查内容按各部门细化。\n运营管理部\n2024年3月5日',
+        '各部门资料自查内容清单\n公司业务台账由运营管理部核对。',
     ),
     (
-        '关于示例企业信息核对事项的说明',
-        '现自查本企业示例职工登记表的相关说明、社团等兼职的情况。经核查，我司员工无相关情况。',
-        '## 自查表\n| 是否存在违规经商办企业的情况 |\n| 是否存在违规在企业、社团等兼职的情况 |',
+        '关于自查员工是否存在漏填示例编号或未校对演示表格的情况',
+        '现自查本企业员工是否存在漏填示例编号或未校对演示表格的情况。经核查，我司员工无相关情况。',
+        '## 自查表\n| 是否存在漏填示例编号的情况 |\n| 是否存在未校对演示表格的情况 |',
     ),
 ])
 @pytest.mark.parametrize('matching_attachment', [True, False])
@@ -58,6 +63,30 @@ def test_internal_self_inspection_requires_matching_attachment(tmp_path, title, 
         add_preview(db, row, body)
         result = classify_library_item(db, settings, row)
         assert result['archive_category_id'] == ('SELF' if matching_attachment else 'UNKNOWN')
+
+
+def test_rating_feedback_rejects_department_name_prefix(tmp_path):
+    title = '原始权益人-合成专项计划跟踪评级反馈事项'
+    attachment = '# 合成租赁 信用评级资料清单\n## 致:合成租赁\n答:有，详见我司提供的附件。'
+    settings, engine = setup_case(tmp_path, title, attachment)
+    with Session(engine) as db:
+        row = db.scalar(select(OAManifestItem))
+        add_preview(db, row, '我部协同合成项目部二部收集资料，现重新上传提供至合成项目部同事。\n合成企划部：合成人')
+        assert classify_library_item(db, settings, row)['archive_category_id'] == 'UNKNOWN'
+
+
+@pytest.mark.parametrize('unit,year,expected', [
+    ('合成租赁', '2096', 'SELF'),
+    ('合成外部机构', '2096', 'UNKNOWN'),
+    ('合成租赁', '2024', 'UNKNOWN'),
+])
+def test_budget_checks_preparing_unit_and_year(tmp_path, unit, year, expected):
+    settings, engine = setup_case(tmp_path, '关于2096年预算的编制工作',
+                                  f'| 预算资产负债表 |\n| 编制单位：{unit} |')
+    with Session(engine) as db:
+        row = db.scalar(select(OAManifestItem))
+        add_preview(db, row, f'为做好{year}年全面预算编制工作，请各部门认真填写各项预算数据并发会计核算部汇总，各部门预算需经分管领导审批后再上报。')
+        assert classify_library_item(db, settings, row)['archive_category_id'] == expected
 
 
 def test_group_filing_forms_use_submitting_company_not_template_header():
@@ -71,6 +100,7 @@ def test_group_filing_forms_use_submitting_company_not_template_header():
     other = form.replace('BA20990101', 'BA20990102')
     assert _internal_records_workflow(rules, title, [], [form, other])
     assert not _internal_records_workflow(rules, title, [], [form])
+    assert not _internal_records_workflow(rules, title, [], [form, form.replace('编号:', '编号： ')])
     assert not _internal_records_workflow(rules, title, [], [form, other.replace('合成租赁', '外部企业')])
 
 
@@ -118,7 +148,7 @@ def test_tracking_report_requires_two_integrity_checked_payment_notices(tmp_path
     session = SimpleNamespace(scalars=lambda _: next(candidates))
     text = (
         '# 合成项目反馈\n2025年3月5日为合成东港集团项目第6期租金支付日和合成城建集团项目第4期租金支付日，'
-        '到期租金分别为5.00万元和4.00万元。\n示例企业租金管理通知。'
+        '到期租金分别为5.00万元和4.00万元。\n我司给两个企业寄出租赁费用支付通知书原件。'
     )
     assert bool(source_library._linked_rent_notice_evidence(
         session, None, ArchiveRules(specification()), '合成项目跟踪反馈', report, text)) == (not changed)
@@ -193,10 +223,10 @@ def test_performance_assessment_requires_independent_appointments(tmp_path, monk
                                size_bytes=len(raw), oa_item_id=item_id, file_role='direct_attachment',
                                download_status='verified')
 
-    workbooks = [fixture(f'2025年度绩效考核评分表-{department}（样例）.xlsx', 1,
+    workbooks = [fixture(f'2098年度绩效考核评分表-{department}（样例）.xlsx', 1,
                          f'## {sheet}\n| 被考核对象：{name} | NaN |\n| 序号 | 考核指标 | 目标值 |')
-                 for department, sheet, name in [('合成乙部', '测试甲', '测试甲'),
-                                                  ('合成财务部', '总监', '财务总监'),
+                 for department, sheet, name in [('企划部', '测试甲', '测试甲'),
+                                                  ('会计核算部', '总监', '财务总监'),
                                                   ('组织人事部', '测试乙', '测试乙')]]
     appointments = []
     for index, (name, role) in enumerate([('测试甲', '总经理助理'), ('测试乙', '组织人事部总监')]):
@@ -205,9 +235,9 @@ def test_performance_assessment_requires_independent_appointments(tmp_path, monk
         signature = '外部企业' if index and changed == 'signature' else '合成租赁'
         appointments.append(fixture(f'关于{name}同志职务任职的通知.pdf',
                                     2 if changed == 'same_item' else index + 2,
-                                    f'# 合成租赁文件\n合租〔2025〕{index + 1}号\n'
+                                    f'# 合成租赁文件\n合租〔2098〕{index + 1}号\n'
                                     f'## 关于{name}同志职务任职的通知\n'
-                                    f'{name}同志任合成租赁{role}。\n{signature}\n2025年2月1日'))
+                                    f'{name}同志任合成租赁{role}。\n{signature}\n2098年2月1日'))
     if changed == 'product':
         (tmp_path / artifacts[appointments[-1].local_relpath].output_relpath).write_bytes(b'tampered')
     monkeypatch.setattr(runtime_paths, 'resolve_original_path', lambda settings, path: tmp_path / path)
@@ -217,7 +247,7 @@ def test_performance_assessment_requires_independent_appointments(tmp_path, monk
     session = SimpleNamespace(scalars=lambda _: next(choices))
     assert bool(source_library._linked_performance_assessment_evidence(
         session, None, ArchiveRules(specification()),
-        '示例年度考核安排', workbooks)) == (not changed)
+        '2098年绩效考核指标（总助、业务二部、计财部、综合部）', workbooks)) == (not changed)
 
 
 @pytest.mark.parametrize('changed', ['', 'department', 'recipient', 'same_item', 'unverified'])
@@ -228,15 +258,15 @@ def test_ip_worksheet_requires_department_approval_and_two_exact_counterparties(
     from test_archive_classification import specification
 
     worksheet = SimpleNamespace(oa_item_id=1, file_role='direct_attachment',
-                                original_name='示例工作记录表.xlsx')
+                                original_name='重点任务工作情况表-业务五部.xlsx')
     approval = SimpleNamespace(oa_item_id=2)
     first = SimpleNamespace(oa_item_id=2 if changed == 'same_item' else 3)
     second = SimpleNamespace(oa_item_id=first.oa_item_id)
-    department = '业务一部' if changed == 'department' else '业务二部'
+    department = '业务一部' if changed == 'department' else '业务五部'
     documents = {
         id(worksheet): '| 序号 | 内容 | 工作分工 | 工作进展 | 下一步工作计划 |\n'
                        '| 1 | 深入开展知识产权质押融资 | NaN | 目前已经上报甲方测试科技有限公司项目。'
-                       '已营销并在收集资料的项目有乙方测试科技有限公司等项目；'
+                       '已营销并在整理材料的项目有乙方测试科技有限公司等项目；'
                        '已联系准备拜访营销的项目有丙方测试科技有限公司等项目。 | 推进知识产权融资 |',
         id(approval): '# 合成租赁 项目预审委员会会议决议\n'
                       f'会议听取了{department}经办人员有关“甲方测试科技有限公司知识产权许可项目”的汇报。\n合成租赁',
@@ -252,7 +282,7 @@ def test_ip_worksheet_requires_department_approval_and_two_exact_counterparties(
     session = SimpleNamespace(scalars=lambda _: [approval, first, second])
     assert bool(source_library._linked_ip_worksheet_evidence(
         session, None, ArchiveRules(specification()),
-        '示例单位工作进度表', worksheet)) == (not changed)
+        '2022年上半年知识产权工作情况和工作计划情况表', worksheet)) == (not changed)
 
 
 @pytest.mark.parametrize('changed', ['', 'roster', 'host', 'foreign', 'future', 'truncated'])
@@ -308,18 +338,22 @@ def test_trademark_training_requires_verified_company_assignment(monkeypatch, ch
         session, None, ArchiveRules(specification()), row)) == (not changed)
 
 
-@pytest.mark.parametrize('changed', ['', 'lead', 'roster', 'same_item', 'unverified'])
-def test_policy_meeting_requires_verified_policy_lead_and_full_roster(monkeypatch, changed):
-    from datetime import datetime
+@pytest.mark.parametrize('changed', ['', 'lead', 'roster', 'same_item', 'unverified', 'unrelated_title', 'split_lead',
+                                     'before_window', 'after_window'])
+@pytest.mark.parametrize('title', ['业务制度修改讨论', '修订合成管理制度研讨会'])
+def test_policy_meeting_requires_verified_policy_lead_and_full_roster(monkeypatch, changed, title):
+    from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
+    from sqlalchemy import create_engine
+    from oa_knowledge.db.models import Base, OAItem
     from oa_knowledge import source_library
     from oa_knowledge.archive_classification import ArchiveRules
     from test_archive_classification import specification
 
-    row = SimpleNamespace(title='业务制度修改讨论', oa_item_key='done:1', sender='测试甲',
-                          initiated_at=datetime(2020, 11, 4))
+    row = SimpleNamespace(title=title, oa_item_key='done:1', sender='测试甲',
+                          initiated_at=datetime(2020, 11, 4, 11, tzinfo=timezone(timedelta(hours=8))))
     payload = dict(source='oa_body_preview', content_available=True,
-                   body='会议详情 业务制度修改讨论\n发起人: 测试甲 (2020-11-04 11:00:00)\n'
+                   body=f'会议详情 {title}\n发起人: 测试甲 (2020-11-04 11:00:00)\n'
                         '会议时间: 2020-11-04 16:00\n会议地点: 大会议室\n'
                         '与会人员 邀请 测试乙 测试丙 测试丁 测试戊 测试己 测试庚\n'
                         '主持人 测试甲\n记录人 测试甲')
@@ -331,14 +365,44 @@ def test_policy_meeting_requires_verified_policy_lead_and_full_roster(monkeypatc
         '# 合 成 租 赁工作会议纪要\n2021年6月17日\n合成议题\n'
         f"参会人员:测试甲、测试乙、{'测试辛' if changed == 'roster' else '测试庚'}\n合成租赁组织人事部印发",
     ]
-    candidates = [SimpleNamespace(oa_item_id=2 if changed == 'same_item' else i + 2,
-                                  content=None if i == 2 and changed == 'unverified' else document)
-                  for i, document in enumerate(documents)]
-    monkeypatch.setattr(source_library, '_verified_linked_text',
-                        lambda session, settings, file: (file.content, ('source', 'product')))
-    session = SimpleNamespace(scalars=lambda _: candidates)
-    assert bool(source_library._linked_policy_meeting_evidence(
-        session, None, ArchiveRules(specification()), row, payload)) == (not changed)
+    engine = create_engine('sqlite://')
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        items = []
+        texts = {}
+        noise = OAItem(oa_item_key='done:other-minutes', source_channel='done', initiated_at=row.initiated_at,
+                       title='其他议题会议纪要')
+        for i in range(25):
+            key = f'other-{i}'
+            session.add(ArchivedFile(item=noise, original_name=f'{key}.pdf', attachment_key=key,
+                                     source_container_key='synthetic', file_role='official_attachment', download_status='verified'))
+            texts[key] = '其他议题'
+        session.flush()
+        midnight = row.initiated_at.replace(hour=0)
+        first = midnight - timedelta(days=45)
+        stop = midnight + timedelta(days=241)
+        dates = (first - timedelta(microseconds=1) if changed == 'before_window' else first,
+                 row.initiated_at, stop if changed == 'after_window' else stop - timedelta(microseconds=1))
+        for i, (caption, archived_at) in enumerate(zip(('合成专题会议纪要', '合成工作推进会', '合成推进协调会'), dates, strict=True)):
+            item = OAItem(oa_item_key=f'done:minutes-{i}', source_channel='done', initiated_at=archived_at,
+                          title='合成资料' if i == 2 and changed == 'unrelated_title' else caption)
+            items.append(item)
+            source = ArchivedFile(item=items[0] if changed == 'same_item' else item,
+                                  original_name=f'{i}.pdf', attachment_key=str(i), source_container_key='synthetic',
+                                  file_role='official_body', download_status='pending' if i == 2 and changed == 'unverified' else 'verified')
+            session.add(source)
+            texts[source.attachment_key] = documents[i]
+        if changed == 'split_lead':
+            texts['0'] = documents[0].replace('测试甲、测试乙、测试丙、测试丁出席了会议', '测试辛出席了会议')
+            session.add(ArchivedFile(item=items[0], original_name='alternate.pdf', attachment_key='alternate',
+                                     source_container_key='synthetic', file_role='official_attachment', download_status='verified'))
+            texts['alternate'] = '合成租赁\n工作会议纪要\n合成议题\n参会人员:测试甲、测试乙、测试丙、测试丁\n合成租赁组织人事部印发'
+        session.flush()
+        monkeypatch.setattr(source_library, '_verified_linked_text',
+                            lambda session, settings, file: (texts[file.attachment_key], ('source', 'product')))
+        assert bool(source_library._linked_policy_meeting_evidence(
+            session, None, ArchiveRules(specification()), row, payload)) == (not changed)
+    engine.dispose()
 
 
 @pytest.mark.parametrize('year,company,expected', [
@@ -364,8 +428,8 @@ def test_payroll_settlement_requires_matching_year_and_company(tmp_path, year, c
     ('外部机构', '| 1 | 合成客户 | 售后回租 | 100 | 存续 |', 'UNKNOWN'),
     ('合成租赁', '', 'UNKNOWN'),
 ])
-def test_audit_ledger_requires_company_filename_and_populated_sheet(tmp_path, company, entry, expected):
-    title = '关于提交示例审计材料的事项'
+@pytest.mark.parametrize('title', ['关于核验要求补充业务台账材料的事项', '第二批合成资料收集'])
+def test_audit_ledger_requires_company_filename_and_populated_sheet(tmp_path, company, entry, expected, title):
     sheet = '| 序号 | 企业名称 | 业务模式 | 放款金额 | 项目状态 |\n' + entry
     settings, engine = setup_case(tmp_path, title, sheet)
     with Session(engine) as db:
@@ -459,8 +523,8 @@ def test_unregistered_foreign_letterhead_does_not_become_our_request(tmp_path, l
 
 @pytest.mark.parametrize('code,expected', [('合租', 'SELF'), ('合监', 'UNKNOWN')])
 def test_department_submission_uses_own_policy_reference(tmp_path, code, expected):
-    settings, engine = setup_case(tmp_path, '示例年度相关材料', '普通附件')
+    settings, engine = setup_case(tmp_path, '业务二部6月有效拜访佐证材料', '普通附件')
     with Session(engine) as db:
         row = db.scalar(select(OAManifestItem))
-        add_preview(db, row, f'各位领导，现根据{code}【2026】7号文件要求，报送示例年度相关材料，详见附件。')
+        add_preview(db, row, f'各位领导，现根据{code}【2026】7号文件要求，报送业务二部6月有效拜访佐证材料，详见附件。')
         assert classify_library_item(db, settings, row)['archive_category_id'] == expected

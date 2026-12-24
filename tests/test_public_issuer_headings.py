@@ -4,6 +4,39 @@ from oa_knowledge.source_library import _external_evidence
 from test_archive_classification import specification
 
 
+@pytest.mark.parametrize("invalid", ["synthetic", None, [" "], ["synthetic", 7]])
+@pytest.mark.parametrize("field", ["training_recipient_departments", "department_code_suffixes", "internal_departments", "finance_departments"])
+def test_private_name_lists_reject_invalid_config(field, invalid):
+    with pytest.raises(ValueError, match=field):
+        ArchiveRules(specification(), regional_config={field: invalid})
+
+
+@pytest.mark.parametrize("field", ["feedback_signers", "handoff_recipients"])
+@pytest.mark.parametrize("invalid", [None, [], {"": "合成甲部"}, {"合成甲部": 3}, {"合成甲部": " 合成乙部"}])
+def test_department_mapping_requires_literal_pairs(field, invalid):
+    with pytest.raises(ValueError, match=field):
+        ArchiveRules(specification(), regional_config={field: invalid})
+
+
+def test_private_literal_notice_requires_request_and_signed_issuer():
+    spec = specification()
+    title = '合成复核通知'
+    issuer = '合成复核单位'
+    spec['regional_profile']['signed_notices'] = [
+        dict(title=title, heading=title, issuer=issuer, addressee='各部门：', request='请提交复核清单')
+    ]
+    rules = ArchiveRules(spec)
+    body = f'# 合成复核\n通知\n各部门：\n本次复核安排如下。\n请提交复核清单。\n附件一\n{issuer}\n2026年5月1日'
+    def signed(document):
+        return (issuer, True) in _external_evidence(rules, title, [], [document])
+    assert signed(body)
+    assert signed(body.replace('合成复核\n通知', title))
+    assert not signed(body.replace('请提交复核清单。', issuer).replace(f'附件一\n{issuer}', '附件一\n请提交复核清单。'))
+    assert not signed(body.replace(issuer, '另一合成单位'))
+    assert not signed(body.replace('请提交复核清单', '供参阅'))
+    assert not signed(body.replace('各部门：', '各成员单位：'))
+
+
 def test_explicit_received_document_attribution_identifies_public_sender():
     rules = ArchiveRules(specification())
     assert ('澄南省合成协会', True) in _external_evidence(rules, '', [], [
@@ -41,13 +74,51 @@ def test_mentions_hypotheticals_and_intermediaries_do_not_identify_sender(prefix
     ['澄川开发区星浦区合成产业发展办公室'],
     ['澄川开发区澄川市星浦区合成协作工作领导小组办公室'],
     ['中国国际贸易促进委员会澄川市星浦区委员会'],
-    ['澄南证监局'],
 ])
 def test_complete_public_issuer_heading(names):
     rules = ArchiveRules(specification())
     title = ' '.join(names) + '关于合成事项的通知'
     found = [name for name, signed in _external_evidence(rules,title,[],[])]
     assert found == names
+
+
+def test_private_regional_issuer_and_routing_are_isolated(tmp_path):
+    import json
+    from oa_knowledge.config import Settings
+    from oa_knowledge.source_library import _external_location
+    from oa_knowledge.classification.regional import private_routing_config
+
+    private = tmp_path / "private"
+    private.mkdir()
+    name = "甲地合成署"
+    (private / "regional_issuers.json").write_text(json.dumps({
+        "issuers": [name],
+        "regions": [{"name": "合成区", "markers": ["甲地"], "prefixes": ["甲地"]}],
+    }), encoding="utf-8")
+    settings = Settings(app={"data_root": str(tmp_path)}, classification_private_dir=private)
+    rules = ArchiveRules(specification())
+    local_rules = ArchiveRules(specification(), regional_config=private_routing_config(settings))
+    title = name + "关于合成事项的通知"
+    assert not _external_evidence(rules, title, [], [])
+    assert _external_evidence(local_rules, title, [], []) == [(name, False)]
+    assert _external_location({"source_organizations": [name]}, {}, local_rules.regional.regions) == ("合成区", "合成署")
+
+
+def test_default_private_profile_is_optional_and_rejects_malformed_json(tmp_path):
+    from oa_knowledge.classification.regional import private_routing_config
+    from oa_knowledge.config import Settings
+
+    settings = Settings(app={"data_root": tmp_path})
+    assert private_routing_config(settings) == {}
+    profile = tmp_path / "classification" / "regional_issuers.json"
+    profile.parent.mkdir()
+    profile.write_text('{"issuers": ["synthetic-office"]}', encoding="utf-8")
+    assert private_routing_config(settings)["issuers"] == ["synthetic-office"]
+    profile.write_text("{", encoding="utf-8")
+    with pytest.raises(ValueError, match="Cannot read regional issuer configuration") as failure:
+        private_routing_config(settings)
+    assert failure.value.__cause__ is None
+    assert failure.value.__context__ is None
 
 
 def test_separate_joint_letterhead_requires_a_following_formal_document_title():

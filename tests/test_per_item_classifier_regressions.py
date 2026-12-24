@@ -21,7 +21,9 @@ def _rules() -> PrivateClassificationConfig:
                     "document_type": "通知",
                 }
             ],
-            "issuer_aliases": {"甲集团": "甲金融服务集团有限公司"},
+            "self_issuer": "澄川星达融资租赁有限公司",
+            "issuer_aliases": {"甲集团": "甲金融服务集团有限公司", "星达租赁": "澄川星达融资租赁有限公司",
+                               "星达融资租赁": "澄川星达融资租赁有限公司"},
             "title_templates": [{"pattern": r"^不会匹配$", "content_origin": "internal", "flow_type": "approval"}],
         }
     )
@@ -45,6 +47,74 @@ def _dossier(title: str, *, document_number: str | None = None) -> OAEvidenceDos
         primary_attachment_reason="no_attachment_confirmed",
         primary_attachment_conflict=False,
     )
+
+
+def test_classification_signature_tracks_product_and_relay_evidence():
+    from oa_knowledge.classification.evidence_dossier import AttachmentEvidence, dossier_material_signature
+
+    initial = _dossier("合成分类复核样本")
+    fingerprint = dossier_material_signature(initial)
+    assert dossier_material_signature(replace(initial, current_decision_id=2)) == fingerprint
+    assert dossier_material_signature(replace(initial, relay_from="合成来源")) != fingerprint
+    assert dossier_material_signature(replace(initial, primary_product_sha256="a" * 64)) != fingerprint
+    first = AttachmentEvidence(1, "first.pdf", "official_attachment", "a" * 64, None, None, None, None)
+    second = replace(first, file_id=2, name="second.pdf")
+    paired = replace(initial, attachments=(first, second), primary_attachment=first, no_attachment_confirmed=False)
+    assert dossier_material_signature(paired) != dossier_material_signature(replace(paired, primary_attachment=second))
+
+
+def test_document_layout_keeps_routing_and_relay_separate_from_signed_evidence():
+    from oa_knowledge.classification.document_layout import extract_document_layout
+
+    layout = extract_document_layout(
+        "版头：合成文件\n文号：合成〔2026〕7号\n印章主体：合成甲\n"
+        "| 拟文单位 | 合成乙 | 转发单位 | 合成戊 |\n"
+        "| 拟文单位 | 来文单位 | 原发单位 | 转发单位 |\n原发单位：合成丙\n正文引用合成丁。\n"
+        "**合成甲**\n2026年3月2日"
+    )
+    assert layout.red_header == ("合成文件",)
+    assert layout.doc_code == ("合成〔2026〕7号",)
+    assert layout.seals == ("合成甲",)
+    assert layout.routing_slots == (("拟文单位", "合成乙"),)
+    assert layout.relay_chain == (("转发单位", "合成戊"), ("原发单位", "合成丙"))
+    assert layout.dated_signatures == (("合成甲", "2026年3月2日"),)
+
+
+def test_signature_date_must_exist_on_the_calendar():
+    from oa_knowledge.classification.document_layout import extract_document_layout
+
+    layout = extract_document_layout("合成甲\n2025年2月29日\n合成乙\n2024年2月29日\n合成丙\n2026年13月1日")
+    assert layout.dated_signatures == (("合成乙", "2024年2月29日"),)
+
+
+def test_empty_edge_cells_preserve_routing_pairs():
+    from oa_knowledge.classification.document_layout import extract_document_layout
+
+    layout = extract_document_layout("||空栏说明|拟文单位|合成甲|\n|来文单位|合成乙|填报单位||")
+    assert layout.routing_slots == (("拟文单位", "合成甲"), ("来文单位", "合成乙"))
+
+
+def test_table_cells_do_not_form_standalone_dated_signatures():
+    from oa_knowledge.classification.document_layout import extract_document_layout
+
+    layout = extract_document_layout(
+        "| 合成甲 |\n| 2026年3月2日 |\n合成乙\n| 2026年3月3日 |\n"
+        "| 合成丙 |\n2026年3月4日\n合成丁\n2026年3月5日"
+    )
+    assert layout.dated_signatures == (("合成丁", "2026年3月5日"),)
+
+
+def test_configured_header_alias_requires_matching_drafter():
+    from oa_knowledge.classification.document_layout import extract_document_layout
+
+    base = _dossier("合成通知")
+    def issuer(fields):
+        return classify_dossier(replace(base, layout=extract_document_layout(fields)), _rules()).canonical_issuer
+
+    assert issuer("版头：甲集团\n拟文单位：甲集团") == "甲金融服务集团有限公司"
+    for evidence in ("来文单位：甲集团", "拟文单位：星达租赁", "转发单位：甲集团",
+                     "拟文单位：甲集团\n拟文单位：待核"):
+        assert issuer("版头：甲集团\n" + evidence) is None
 
 
 def test_document_number_beats_original_sender_marker() -> None:
@@ -202,7 +272,7 @@ def test_issuer_normalization_removes_display_wrappers_and_stabilizes_joint_memb
     "传达学习了甲市财政局文件",
     "为落实甲市财政局通知",
     "团有限公司",
-    "澄南省地方金融监督管理局(或省级监管部门)",
+    "示范省地方金融监督管理局(或省级监管部门)",
 ])
 def test_issuer_normalization_rejects_non_issuer_text(value: str):
     assert normalize_canonical_issuer(value, _rules()) is None

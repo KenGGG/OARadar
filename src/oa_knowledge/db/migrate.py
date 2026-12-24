@@ -6,10 +6,11 @@ from alembic.config import Config
 
 
 def upgrade_database(database_path: Path) -> None:
-    root = Path(__file__).resolve().parents[3]
-    config = Config(str(root / "alembic.ini"))
-    config.set_main_option("script_location", str(Path(__file__).resolve().parent / "migrations"))
-    config.set_main_option("sqlalchemy.url", f"sqlite:///{database_path}")
+    config = Config()
+    migrations = Path(__file__).resolve().parent / "migrations"
+    # Alembic interpolates percent signs in options, including literal filesystem paths.
+    config.set_main_option("script_location", str(migrations).replace("%", "%%"))
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{database_path}".replace("%", "%%"))
     database_path.parent.mkdir(parents=True, exist_ok=True)
     _remove_empty_alembic_temp_tables(database_path)
     command.upgrade(config, "head")

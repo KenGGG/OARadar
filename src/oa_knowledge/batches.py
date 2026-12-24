@@ -305,7 +305,6 @@ def validate_batch(session: Session, identifier: str) -> ValidationReport:
     ``unresolved`` must be 0 for the batch to be considered reconciled.
     """
     batch = get_batch(session, identifier)
-    total_items = len(batch.items)
     archived = session.scalar(
         select(func.count()).select_from(BatchItem).where(
             BatchItem.batch_id == batch.id, BatchItem.archive_status == "archived",

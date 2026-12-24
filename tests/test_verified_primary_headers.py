@@ -42,8 +42,11 @@ def test_submission_title_matches_only_one_verified_report():
     assert _title_primary_file_ids([report, reference], title) == {2}
 
 
-def test_representative_reply_uses_numbered_cover_over_embedded_issuer(tmp_path):
-    caption = '合成监管局关于报送区人大第123号代表建议答复的函'
+@pytest.mark.parametrize('caption', [
+    '合成监管局关于报送区人大第123号代表建议答复的函',
+    '合成监管局关于合成业务办理情况的函',
+])
+def test_numbered_cover_over_embedded_issuer(tmp_path, caption):
     title = f'【文件传阅】{caption}(由合成人原发)'
     body = f'# 合成监管局\nB类\n合监函〔2025〕7号\n# {caption}\n发文单位：合成集团'
     settings, engine = setup_case(tmp_path, title, body)
@@ -51,6 +54,7 @@ def test_representative_reply_uses_numbered_cover_over_embedded_issuer(tmp_path)
         enable_external_routing(db)
         result = classify_library_item(db, settings, db.scalar(select(OAManifestItem)))
         assert result['source_organizations'] == ['合成监管局']
+        assert result['library_primary_basis'] == 'numbered_letter_cover'
         assert not result['needs_review']
 
 
@@ -68,6 +72,49 @@ def header_case(tmp_path, **change):
         row=db.scalar(select(OAManifestItem));add_preview(db,row,'',source='verified_local_body',verified_attachment_headers=[record])
         db.commit()
     return settings,engine,proof
+
+
+@pytest.mark.parametrize("method", ["visual_header", "visual_seal", "visual_imprint"])
+def test_item_dossier_binds_header_to_verified_primary_and_invalidates_on_image_change(tmp_path, method):
+    from sqlalchemy.orm import sessionmaker
+    from oa_knowledge.classification.evidence_dossier import DatabaseEvidenceDossierLoader, dossier_material_signature
+    from oa_knowledge.classification.per_item_classifier import classify_dossier
+    from oa_knowledge.classification.private_config import load_private_classification_config
+    from oa_knowledge.web.workflow_views import update_item_classification
+    from test_classification_private_config import _write_private_config
+
+    settings, engine, proof = header_case(tmp_path, issuers=["SRA"])
+    settings.classification_private_dir = _write_private_config(tmp_path / "private")
+    config = load_private_classification_config(settings.classification_private_dir).config
+    try:
+        with Session(engine) as db:
+            item_id = db.scalar(select(ArchivedFile)).oa_item_id
+            if method != "visual_header":
+                preview = db.scalar(select(TitleReviewEvidence))
+                payload = json.loads(preview.payload_json)
+                record = payload.pop("verified_attachment_headers")[0]
+                record.update(method=method, page=2)
+                cache = settings.data_root / "verified-header-evidence" / record["source_sha256"] / "header.json"
+                cache.parent.mkdir(parents=True)
+                cache.write_text(json.dumps(record), encoding="utf-8")
+                preview.payload_json = json.dumps(payload)
+                db.commit()
+        update_item_classification(settings, item_id, content_origin="external", business_category=None,
+                                   canonical_issuer="Synthetic Records Authority", reason="synthetic seed", engine=engine)
+        loader = DatabaseEvidenceDossierLoader(sessionmaker(engine), settings, config)
+        dossier = loader("done:synthetic")
+        assert dossier.verified_header_issuers == ("SRA",)
+        proposal = classify_dossier(dossier, config)
+        assert proposal.canonical_issuer == "Synthetic Records Authority"
+        assert proposal.origin_evidence_source == ("document_header" if method == "visual_header" else method)
+        signature = dossier_material_signature(dossier)
+        assert dossier_material_signature(loader("done:synthetic", load_text=False)) == signature
+        proof.write_bytes(b"synthetic changed page")
+        changed = loader("done:synthetic", load_text=False)
+        assert changed.verified_header_issuers == ()
+        assert dossier_material_signature(changed) != signature
+    finally:
+        engine.dispose()
 
 
 def test_full_primary_header_overrides_incomplete_parser_names_and_is_hash_bound(tmp_path):

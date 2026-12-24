@@ -1,3 +1,4 @@
+from pathlib import Path
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -17,7 +18,8 @@ import hashlib
 def specification():
     def institution(identity, name, code):
         return dict(id=identity, name=name, issuer_name_pattern=name, document_code_pattern=code)
-    return dict(version="synthetic-classification-v1", normalization=dict(optional_display_prefixes=["【文件传阅】"]),
+    return dict(regional_profile=json.loads((Path(__file__).parent / "fixtures/regional_profile.json").read_text(encoding="utf8")),
+                version="synthetic-classification-v1", normalization=dict(optional_display_prefixes=["【文件传阅】"]),
         folder_structure=dict(categories=[dict(id=key, folder=value) for key, value in CATEGORIES.items()], create_month_subfolder=False, missing_year_value="年份待确认"),
         classification=dict(rules=[dict(id=rule, category=category) for rule, category in zip(["C01","C02","C03","C04","C99"], ["PUBLICATION","SELF","GROUP","EXTERNAL","UNKNOWN"])], self_workflow_title_patterns=[r"^业务一部工作简报", r"^.{0,70}直租项目风险评审报告$"]),
         mappings=dict(self_organization=institution("S", "合成租赁", "合租"), group_organizations=[institution("G", "合成集团", "合集")], external_organizations=[institution("E", "合成监管局", "合监")], publication_series=[dict(id="P", name="合成信息", title_pattern="合成信息"), dict(id="P2", name="合成学习选刊", title_pattern="合成学习选刊")]))
@@ -88,7 +90,7 @@ def test_group_assignment_without_original_sender_requires_verified_body():
 @pytest.mark.parametrize("title,category", [
     ("合租〔2026〕12号 关于发布办法", "SELF"), ("客户直租项目风险评审报告", "SELF"),
     ("合集[2026]12号 文件", "GROUP"), ("合成监管局关于发布通知", "EXTERNAL"),
-    ("合成信息 第三期", "PUBLICATION"), ("业务一部工作简报0101", "SELF"),
+    ("合成信息 第三期", "PUBLICATION"), ("业务一部工作简报0708", "SELF"),
     ("关于发布通知", "UNKNOWN"), ("政府学习资料20261010", "UNKNOWN"),
     ("客户合同涉及合成监管局", "UNKNOWN"), ("合成监管局客户合同", "UNKNOWN"),
     ("合成信息和合成学习选刊", "UNKNOWN"), ("合成集团与合成监管局关于通知", "UNKNOWN"),

@@ -1,0 +1,20 @@
+[Unit]
+Description=OARadar local service supervisor
+After=network-online.target
+Wants=network-online.target
+Conflicts=oaradar-web.service oaradar-worker.service oaradar-markdown-worker.service oaradar-daily-done.service oaradar-hourly.timer oaradar-nightly.timer
+
+[Service]
+Type=simple
+WorkingDirectory={{PROJECT_ROOT}}
+Environment="PATH={{LIBREOFFICE_BIN}}:{{PROJECT_ROOT}}/.venv/bin:{{UV_BIN_DIR}}:/usr/local/bin:/usr/bin:/bin"
+EnvironmentFile={{ENV_FILE}}
+ExecStart="{{UV_BIN}}" run oa supervisor --config "{{CONFIG_PATH}}"
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=false
+UMask=0077
+
+[Install]
+WantedBy=default.target

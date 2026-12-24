@@ -5,7 +5,6 @@ import argparse
 from collections import Counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -16,6 +15,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 from oa_knowledge.classification.private_config import load_private_classification_config
 from oa_knowledge.config import load_settings
+from oa_knowledge.platform_lock import lock_exclusive
 from oa_knowledge.db.models import OAManifestItem, PipelineTask
 from oa_knowledge.done_convergence import DoneConvergencePlanner
 from oa_knowledge.scheduled_sync import run_nightly_scan
@@ -37,7 +37,7 @@ def protected_keys(bulk_root: Path) -> set[str]:
 def lock_file(path: Path, *, blocking: bool = True):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('a') as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        lock_exclusive(stream.fileno(), blocking=blocking)
         yield
 
 

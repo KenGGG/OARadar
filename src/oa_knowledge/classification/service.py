@@ -276,18 +276,23 @@ class ClassificationService:
         )
         dossier = loader(item_key, load_text=False)
         material_signature = dossier_material_signature(dossier)
+        config_signature = _sha256(self._config.model_dump(mode="json"))
         reason = json.loads(current.classification_reason_json or "{}")
-        if current.classification_status == "classified" and reason.get("classifier") == CLASSIFIER_VERSION and reason.get("material_signature") == material_signature:
+        if (current.classification_status == "classified"
+                and reason.get("classifier") == CLASSIFIER_VERSION
+                and reason.get("config_signature") == config_signature
+                and reason.get("material_signature") == material_signature):
             return current
 
-        proposed = classify_dossier(dossier, self._config)
-        if proposed.classification_status == "needs_review":
+        if dossier.primary_attachment is not None:
             dossier = loader(item_key)
-            proposed = classify_dossier(dossier, self._config)
+            material_signature = dossier_material_signature(dossier)
+        proposed = classify_dossier(dossier, self._config)
         input_sha = _sha256(
             {
                 "classifier": CLASSIFIER_VERSION,
-                "config": self._config.model_dump(mode="json"),
+                "config_signature": config_signature,
+                "material_signature": material_signature,
                 "item_key": item_key,
                 "title": dossier.title,
                 "initiator": dossier.initiator,
@@ -340,6 +345,7 @@ class ClassificationService:
                 classification_reason_json=_canonical_json(
                     {
                         "classifier": CLASSIFIER_VERSION,
+                        "config_signature": config_signature,
                         "material_signature": material_signature,
                         "origin_evidence_source": proposed.origin_evidence_source,
                         "classification_evidence_source": proposed.classification_evidence_source,

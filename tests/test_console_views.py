@@ -53,6 +53,36 @@ def test_web_runtime_secrets_stay_outside_data(config_file: Path) -> None:
     assert not (settings.data_root / "runtime").exists()
 
 
+def test_dashboard_counts_latest_pending_delivery(config_file: Path) -> None:
+    from oa_knowledge.web.console_views import build_dashboard
+
+    settings = load_settings(config_file)
+    settings.data_root.mkdir(parents=True)
+    upgrade_database(settings.database_path)
+    engine = create_db_engine(settings.database_path)
+    try:
+        with Session(engine) as session:
+            for index, deliveries in enumerate([["failed", "sent"], [], ["rejected"]]):
+                item = LogicalItem(logical_key=str(index), title="Synthetic")
+                session.add(item)
+                session.flush()
+                session.add(ItemOccurrence(
+                    logical_item_id=item.id, occurrence_key=str(index), channel="pending",
+                    occurrence_status="active", cleanup_status="cleanup_failed" if index == 2 else "pending_cleanup",
+                ))
+                for attempt, status in enumerate(deliveries):
+                    session.add(NotificationDelivery(
+                        logical_item_id=item.id, channel="feishu", notification_type="pending_summary",
+                        idempotency_key=f"{index}-{attempt}", status=status,
+                    ))
+            session.commit()
+        metrics = build_dashboard(settings, engine=engine)["pending_notification"]
+        assert metrics["feishu_success"] == metrics["feishu_failed"] == metrics["cleanup_failed"] == 1
+        assert metrics["awaiting_cleanup"] == 2
+    finally:
+        engine.dispose()
+
+
 def test_dashboard_reports_three_chains(config_file: Path) -> None:
     client = _client(config_file)
     resp = client.get("/api/dashboard")
@@ -62,6 +92,20 @@ def test_dashboard_reports_three_chains(config_file: Path) -> None:
         assert chain in payload
         assert payload[chain]["status"] in {"normal", "abnormal"}
     assert isinstance(payload["needs_attention"], list)
+
+
+def test_search_http_validates_cursor_before_reading_archive(config_file: Path) -> None:
+    with _client(config_file) as client:
+        client.get("/api/dashboard")
+        headers = {"x-csrf-token": client.cookies["oa_csrf"]}
+        for cursor in (0, "r1e999:1", "rnan:2", "r0:9223372036854775808"):
+            response = client.post("/api/markdown-search", json={"query": "合成", "before": cursor}, headers=headers)
+            assert response.status_code == 422
+            assert any(error["loc"][:2] == ["body", "before"] for error in response.json()["detail"])
+        for cursor in (1, "r0:9007199254740993"):
+            response = client.post("/api/markdown-search", json={"query": "合成", "before": cursor}, headers=headers)
+            assert response.status_code == 200
+            assert response.json()["items"] == []
 
 
 def test_dashboard_surfaces_a_live_oa_login_activity_without_oa_content(config_file: Path) -> None:

@@ -3,12 +3,12 @@ import json
 import subprocess
 import os
 from pathlib import Path
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from oa_knowledge.archive.writer import atomic_write_bytes
 from oa_knowledge.db.models import OperationJob, OAManifestItem, OAItem, PipelineTask
-from oa_knowledge.web.delivery_facts import delivery_facts
+from oa_knowledge.delivery_facts import delivery_facts, delivery_facts_map
 from oa_knowledge.notifications.feishu_service import FeishuService
 from oa_knowledge.notifications.models import DeliveryResult
 
@@ -94,25 +94,46 @@ def poll_daily_reports(settings, engine, state, now):
         _poll_daily_reports(settings, engine, state, now)
 
 
+_TERMINAL_RECEIPTS = {}
+
+
+def _pending_receipts(root):
+    """Do not re-read every sent record on each heartbeat. Cache no document data."""
+    for path in root.glob('*.json'):
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        if _TERMINAL_RECEIPTS.get(path) == stamp:
+            continue
+        record = json.loads(path.read_text(encoding='utf8'))
+        if record['status'] in {'sent', 'sending', 'unknown', 'failed', 'merged'}:
+            _TERMINAL_RECEIPTS[path] = stamp
+            continue
+        yield path, record
+
+
 def _poll_daily_reports(settings, engine, state, now):
     _poll_failure_reports(settings, engine, state, now)
     root = settings.runtime_root / 'daily-done-reports'
     root.mkdir(parents=True, exist_ok=True)
     identity = state.get('inventory_job_id')
     download_id = state.get('download_job_id')
-    if identity and download_id and 'baseline_keys' in state and state.get('phase') == 'finished':
+    if identity and download_id and state.get('phase') == 'finished':
         path = root / f'{identity}.json'
         if not path.exists():
+            # An independent receipt watcher sees the compact heartbeat.
+            # Never infer an empty baseline if a checkpoint is absent or stale.
+            if 'baseline_keys' not in state:
+                checkpoint = settings.runtime_root / 'daily-done-checkpoint.json'
+                saved = json.loads(checkpoint.read_text(encoding='utf8')) if checkpoint.exists() else {}
+                if (saved.get('inventory_job_id'), saved.get('download_job_id')) == (identity, download_id):
+                    state = saved
             with Session(engine) as db:
                 inventory = db.get(OperationJob, identity)
-                if inventory and inventory.status == 'completed':
+                if inventory and inventory.status == 'completed' and 'baseline_keys' in state:
                     keys = sorted(set(json.loads(inventory.parameters_json).get('keys', [])) - set(state.get('baseline_keys', [])))
                     record = dict(inventory_job_id=identity, download_job_id=download_id, date=state.get('run_date'), keys=keys, status='waiting', attempts=0)
                     atomic_write_bytes(json.dumps(record).encode(), root, path.name)
-    for path in root.glob('*.json'):
-        record = json.loads(path.read_text(encoding='utf8'))
-        if record['status'] in {'sent', 'sending', 'unknown', 'failed'}:
-            continue
+    for path, record in _pending_receipts(root):
         if record.get('retry_at') and now < datetime.fromisoformat(record['retry_at']):
             continue
         keys = record['keys']
@@ -125,26 +146,34 @@ def _poll_daily_reports(settings, engine, state, now):
             if active:
                 continue
             manifests = list(db.scalars(select(OAManifestItem).where(OAManifestItem.oa_item_key.in_(keys))))
-            items = list(db.scalars(select(OAItem).where(OAItem.oa_item_key.in_(keys))))
-            facts = [delivery_facts(db, item) for item in items]
-            downloaded = sum(m.processing_status == 'downloaded' for m in manifests)
-            empty = sum(m.processing_status == 'no_attachment' for m in manifests)
-            excluded = sum(m.processing_status == 'skipped' for m in manifests)
+            eligible = [m for m in manifests if m.processing_status != 'skipped' and not m.matched_exclusion_keyword]
+            downloaded_keys = [m.oa_item_key for m in eligible if m.processing_status == 'downloaded']
+            items = list(db.scalars(select(OAItem).where(OAItem.oa_item_key.in_(downloaded_keys))))
+            facts = ([delivery_facts(db, items[0])] if len(items) == 1 else
+                     list(delivery_facts_map(db, items, include_attachment_status=True).values()))
+            downloaded = len(downloaded_keys)
+            empty = sum(m.processing_status == 'no_attachment' and m.no_attachment_confirmed for m in eligible)
+            excluded = len(manifests) - len(eligible)
             md = sum(f['expected'] > 0 and f['successful'] == f['expected'] for f in facts)
-            classified = sum(f['classification_status'] == 'classified' for f in facts)
+            classified = sum(f['classification_status'] == 'classified' and f['expected'] > 0
+                             and f['successful'] == f['expected'] for f in facts)
             files = sum(f['successful'] for f in facts)
             expected = sum(f['expected'] for f in facts)
         counts = dict(discovered=len(keys), downloaded=downloaded, no_attachment=empty, excluded=excluded,
                       md_items=md, md_files=files, expected_files=expected, classified=classified,
-                      classification_unfinished=max(0,len(keys)-excluded-classified),
+                      md_unfinished=downloaded-md, classification_unfinished=md-classified,
                       download_unfinished=max(0,len(keys)-downloaded-empty-excluded))
         record['counts'] = counts
-        text = (f"OARadar 每日新增 OA 处理汇总 · {record['date']}\n"
+        alerts = settings.runtime_root / 'daily-done-alerts'
+        recovered = any(alerts.glob(f"{record['inventory_job_id']}-*-controller_error.json"))
+        note = "同步调度曾出现异常，已自动恢复。\n" if recovered else ""
+        text = (f"OARadar 每日新增 OA 处理汇总 · {record['date']}\n{note}"
                 f"发现新增事项：{len(keys)} 项\n附件下载成功：{downloaded} 项\n"
                 f"无附件：{empty} 项；按规则排除：{excluded} 项\n"
                 f"完整 MD 化：{md} 项；成功 MD 附件：{files}/{expected} 份\n"
                 f"分类成功：{classified} 项\n"
-                f"下载未完成：{counts['download_unfinished']} 项；分类失败或待复核：{counts['classification_unfinished']} 项\n"
+                f"下载未完成：{counts['download_unfinished']} 项；转换未完成：{counts['md_unfinished']} 项\n"
+                f"转换完成待分类或复核：{counts['classification_unfinished']} 项\n"
                 "统计仅针对本轮新增事项；有异常不代表全部处理成功。")
         _send_report(settings, root, path, record, text, now)
 
@@ -163,7 +192,12 @@ def _send_report(settings, root, path, record, text, now):
     record.update(status='sending', attempts=record['attempts']+1)
     atomic_write_bytes(json.dumps(record).encode(), root, path.name)
     result = service.send({'msg_type':'text','content':{'text':text}})
-    record['status'] = 'sent' if result.status == 'sent' else 'retry_wait' if result.retryable and record['attempts'] < 3 else 'unknown' if result.status == 'unknown_outcome' else 'failed'
+    if result.status in {'unknown', 'unknown_outcome'}:
+        record['status'] = 'unknown'
+    elif result.status == 'sent':
+        record['status'] = 'sent'
+    else:
+        record['status'] = 'retry_wait' if result.retryable and record['attempts'] < 3 else 'failed'
     record['error_code'] = result.error_code
     record['updated_at'] = now.isoformat()
     if record['status'] == 'retry_wait':
@@ -179,7 +213,8 @@ def _poll_failure_reports(settings, engine, state, now):
     if identity and status in {'failed', 'auth_required', 'controller_error', 'partial'}:
         phase = state.get('phase', 'unknown')
         path = root / f'{identity}-{phase}-{status}.json'
-        if not path.exists():
+        if not path.exists() or (status == 'controller_error' and
+                                 json.loads(path.read_text(encoding='utf8'))['status'] == 'merged'):
             with Session(engine) as db:
                 job = db.get(OperationJob, state.get('download_job_id') if phase == 'download' else identity)
                 current, total = (job.progress_current or 0, job.progress_total) if job else (0, None)
@@ -190,11 +225,20 @@ def _poll_failure_reports(settings, engine, state, now):
                     f"状态：{reason}\n清单或下载进度：{current}/{total if total is not None else '未知'} 项\n"
                     "本轮不能视为同步完成。断点已保留；恢复处理结束后另发结果汇总。")
             record = dict(status='waiting', attempts=0, text=text)
+            if status == 'controller_error':
+                record.update(inventory_job_id=identity, phase=phase,
+                              defer_until=(now + timedelta(minutes=30)).isoformat())
             atomic_write_bytes(json.dumps(record, ensure_ascii=False).encode(), root, path.name)
-    for path in root.glob('*.json'):
-        record = json.loads(path.read_text(encoding='utf8'))
-        if record['status'] in {'sent', 'sending', 'unknown', 'failed'}:
-            continue
+    for path, record in _pending_receipts(root):
+        if record.get('defer_until'):
+            if identity == record['inventory_job_id'] and (
+                status != 'controller_error' or state.get('phase', 'unknown') != record['phase']
+            ):
+                record['status'] = 'merged'
+                atomic_write_bytes(json.dumps(record).encode(), root, path.name)
+                continue
+            if now < datetime.fromisoformat(record['defer_until']):
+                continue
         if record.get('retry_at') and now < datetime.fromisoformat(record['retry_at']):
             continue
         _send_report(settings, root, path, record, record['text'], now)

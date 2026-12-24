@@ -6,18 +6,14 @@ from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from test_markdown_queue import _mark_publishable
 
 from oa_knowledge.config import load_settings
 from oa_knowledge.db.engine import create_db_engine
 from oa_knowledge.db.migrate import upgrade_database
 from oa_knowledge.db.models import ArchivedFile, MarkdownExport, MarkdownTask, OAItem
 from oa_knowledge.markdown_export.paths import markdown_path_for_source
-from oa_knowledge.markdown_queue import (
-    SCHEMA_VERSION,
-    audit_handoff,
-    enqueue_missing_markdown_tasks,
-)
+from oa_knowledge.markdown_export.render import SCHEMA_VERSION
+from oa_knowledge.markdown_queue import audit_handoff
 from oa_knowledge.source_roles import MARKDOWN_SOURCE_ROLES
 
 
@@ -31,7 +27,6 @@ def _make_item(session: Session, oa_item_key: str) -> OAItem:
     item = OAItem(oa_item_key=oa_item_key, source_channel="done", title="合成事项")
     session.add(item)
     session.flush()
-    _mark_publishable(session, item)
     return item
 
 
@@ -51,61 +46,36 @@ def _make_verified_file(session: Session, oa_item_id: int, *, role: str, relpath
     return f
 
 
-def test_enqueue_missing_markdown_tasks_picks_up_verified(config_file) -> None:
+def test_empty_legacy_queue_view_works_with_readonly_connection(config_file, monkeypatch):
+    from sqlalchemy import event
+    from oa_knowledge import markdown_queue
+
+    settings, engine = _engine(config_file)
+    @event.listens_for(engine, "checkout")
+    def require_readonly(connection, *_):
+        connection.execute("PRAGMA query_only = ON")
+
+    monkeypatch.setattr(markdown_queue, "create_db_engine", lambda _: engine)
+    view = markdown_queue.queue_view(settings)
+    assert view["paused"] is False
+    assert view["pdf_mineru"]["paused"] is False
+    assert view["queued"] == 0
+
+
+def test_pdf_campaign_counts_only_matching_files_and_exports(config_file):
+    from oa_knowledge.markdown_queue import pdf_mineru_view
+
     settings, engine = _engine(config_file)
     with Session(engine) as session:
-        item = _make_item(session, "done:1")
-        session.add(item); session.flush()
-        f = _make_verified_file(session, item.id, role=MARKDOWN_SOURCE_ROLES[0],
-                                relpath="originals/2026/07/OA-1/attachments/报告.pdf")
-        session.commit()
-        fid = f.id
-
-    queued = enqueue_missing_markdown_tasks(engine)
-    assert queued == 1
-    with Session(engine) as session:
-        task = session.scalar(select(MarkdownTask).where(MarkdownTask.source_file_id == fid))
-        assert task is not None
-        assert task.schema_version == SCHEMA_VERSION
-        assert task.status == "queued"
-
-
-def test_enqueue_missing_markdown_tasks_skips_non_source_and_unverified(config_file) -> None:
-    settings, engine = _engine(config_file)
-    with Session(engine) as session:
-        item = _make_item(session, "done:2")
-        session.add(item); session.flush()
-        # role not in MARKDOWN_SOURCE_ROLES -> skipped
-        _make_verified_file(session, item.id, role="thumbnail", relpath="originals/unknown/x/t.png")
-        # not verified -> skipped
-        _make_verified_file(session, item.id, role=MARKDOWN_SOURCE_ROLES[0],
-                            relpath=None, status="download_failed")
-        # no local_relpath -> skipped
-        _make_verified_file(session, item.id, role=MARKDOWN_SOURCE_ROLES[0], relpath=None)
-        session.commit()
-
-    assert enqueue_missing_markdown_tasks(engine) == 0
-
-
-def test_enqueue_missing_markdown_tasks_idempotent_with_export(config_file) -> None:
-    settings, engine = _engine(config_file)
-    with Session(engine) as session:
-        item = _make_item(session, "done:3")
-        session.add(item); session.flush()
-        f = _make_verified_file(session, item.id, role=MARKDOWN_SOURCE_ROLES[0],
-                                relpath="originals/2026/07/OA-3/报告.pdf")
+        item = _make_item(session, "done:pdf-count")
+        for i, (name, parser) in enumerate([("a.PDF", "mineru"), ("b.pdf", "direct-text"), ("c.doc", "mineru")]):
+            source = _make_verified_file(session, item.id, role=MARKDOWN_SOURCE_ROLES[0], relpath=name)
+            session.add(MarkdownExport(source_file_id=source.id, source_relpath=name, markdown_relpath=f"{i}.md",
+                                       schema_version=SCHEMA_VERSION, status="success", source_sha256="0" * 64,
+                                       parse_engine=parser, parse_engine_version="1", parse_config_hash="cfg"))
         session.flush()
-        # Already successfully converted -> must not be re-queued.
-        session.add(MarkdownExport(
-            source_file_id=f.id, source_relpath=f.local_relpath, markdown_relpath="workspace/raw/sources/oa/done/2026/07/OA-3/报告.pdf.md",
-            schema_version=SCHEMA_VERSION, status="success", source_sha256="0" * 64, parse_engine="direct-text", parse_engine_version="1", parse_config_hash="cfg",
-        ))
-        session.commit()
-        fid = f.id
-
-    assert enqueue_missing_markdown_tasks(engine) == 0
-    with Session(engine) as session:
-        assert session.scalar(select(MarkdownTask).where(MarkdownTask.source_file_id == fid)) is None
+        assert pdf_mineru_view(session, settings) == {
+            "paused": False, "total": 2, "queued": 0, "running": 0, "succeeded": 1, "failed": 0, "skipped": 2}
 
 
 def test_audit_handoff_reports_counts(config_file) -> None:
@@ -138,13 +108,24 @@ def test_audit_handoff_reports_counts(config_file) -> None:
     report = audit_handoff(engine, settings)
     assert report["verified_source_files"] == 1
     assert report["markdown_success"] == 2
-    assert report["markdown_tasks"] == 1
-    assert report["pending"] == 1
+    assert report["queue_source"] == "pipeline"
+    assert report["legacy_markdown_tasks"] == {"total": 1, "pending": 1, "failed": 0}
+    assert report["markdown_tasks"] == 0
+    assert report["pending"] == 0
     assert report["failed"] == 0
-    # one orphan export (source_file_id 999999 absent)
+    # The export without a source_file_id has no backing archive record.
     assert report["orphan_exports"] == 1
     # the orphan export's source_relpath does not exist on disk
     assert report["missing_paths"] >= 1
+    src.unlink()
+    before_retry = audit_handoff(engine, settings)
+    with Session(engine) as session:
+        task = session.scalars(select(MarkdownTask)).one()
+        session.add(MarkdownTask(source_file_id=task.source_file_id, schema_version="retry", status="failed"))
+        session.commit()
+    after_retry = audit_handoff(engine, settings)
+    assert after_retry["missing_paths"] == before_retry["missing_paths"] + 1
+    assert after_retry["legacy_markdown_tasks"] == {"total": 2, "pending": 1, "failed": 1}
 
 
 def test_markdown_output_path_mirrors_originals_under_markdown_root(config_file) -> None:

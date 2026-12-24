@@ -73,8 +73,11 @@ def needs_word_pdf_ocr(source: Path, engine: str | None, body: str) -> bool:
         return False
     kind = detect_format(source).actual_file_type
     if kind == 'docx':
-        with zipfile.ZipFile(source) as package:
-            return any(name.startswith('word/media/') for name in package.namelist())
+        try:
+            with zipfile.ZipFile(source) as package:
+                return any(name.startswith('word/media/') for name in package.namelist())
+        except (zipfile.BadZipFile, OSError):
+            return False
     return kind == 'doc' and (not body.strip() or '![' in body or 'graphic' in body or '图片未' in body)
 
 
@@ -151,6 +154,13 @@ def restore_scan_pages(docx: Path, pdf: Path) -> int:
     return len(images)
 
 
+def _word_conversion_timeout(size_bytes: int) -> int:
+    """Give scan-heavy documents more time, bounding each isolated process."""
+    mib = 1024 * 1024
+    extra_mib = max(0, (size_bytes - 1) // mib)
+    return min(600, 180 + 60 * extra_mib)
+
+
 def word_to_pdf(file_path: Path, output_dir: Path) -> Path:
     """Convert only a private, normalized copy, with an isolated Office profile."""
     import fitz
@@ -170,7 +180,8 @@ def word_to_pdf(file_path: Path, output_dir: Path) -> Path:
         command = [executable, f'-env:UserInstallation={(temporary / "profile").as_uri()}',
                    '--headless', '--norestore', '--convert-to', 'pdf:writer_pdf_Export',
                    '--outdir', str(temporary), str(source)]
-        completed = _run_office_process(command, timeout=180)
+        timeout = _word_conversion_timeout(source.stat().st_size)
+        completed = _run_office_process(command, timeout=timeout)
         pdf = temporary / 'document.pdf'
         if completed.returncode or not pdf.is_file():
             raise RuntimeError('word_pdf_conversion_failed:' + (completed.stderr or completed.stdout)[-500:])
@@ -180,7 +191,7 @@ def word_to_pdf(file_path: Path, output_dir: Path) -> Path:
         if kind == 'doc':
             converted = _run_office_process([executable, command[1], '--headless', '--norestore',
                 '--convert-to', 'docx', '--outdir', str(temporary), str(source)],
-                timeout=180)
+                timeout=timeout)
             normalized = temporary / 'document.docx'
             if converted.returncode or not normalized.is_file():
                 raise RuntimeError('word_scan_inventory_unavailable')
@@ -197,10 +208,25 @@ def word_to_pdf(file_path: Path, output_dir: Path) -> Path:
         return destination
 
 
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_VERSION_CACHE: dict[tuple[str, int | None], str] = {}
+
+
 def libreoffice_engine_version() -> str:
     executable = office_executable()
     if executable is None:
         return "unavailable"
+    use_cache = subprocess.run is _ORIG_SUBPROCESS_RUN
+    cache_key: tuple[str, int | None] | None = None
+    if use_cache:
+        try:
+            mtime_ns: int | None = Path(executable).stat().st_mtime_ns
+        except OSError:
+            mtime_ns = None
+        cache_key = (executable, mtime_ns)
+        cached = _VERSION_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
     try:
         args=[executable,'--version']
         portable=Path(__file__).resolve().parents[3]/'runtime'/'tools'/'libreoffice'
@@ -212,7 +238,10 @@ def libreoffice_engine_version() -> str:
             creationflags=subprocess.CREATE_NO_WINDOW if os.name=='nt'else 0,
         )
         match = re.search(r'\b\d+(?:\.\d+)+\b', output.stdout or output.stderr)
-        return match.group(0) if match else "unknown"
+        version = match.group(0) if match else "unknown"
+        if use_cache and cache_key is not None and version != "unknown":
+            _VERSION_CACHE[cache_key] = version
+        return version
     except (OSError, subprocess.SubprocessError):
         return "unknown"
 

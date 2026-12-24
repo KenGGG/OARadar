@@ -103,7 +103,10 @@ def run_pending_scan(
     discovery = adapter.discover_all_pages(page_delay_seconds=page_delay_seconds)
     complete_snapshot = (
         discovery.source_total_pages is not None
-        and discovery.pages_scanned >= discovery.source_total_pages
+        and discovery.pages_scanned == discovery.source_total_pages
+        and discovery.source_total_count == len(discovery.items)
+        and len({item.occurrence_key for item in discovery.items}) == len(discovery.items)
+        and getattr(discovery, "scanned_row_count", len(discovery.items)) == len(discovery.items)
     )
     result = sync_pending_discovery(
         session,
@@ -114,6 +117,7 @@ def run_pending_scan(
     summary = {
         "source_total": discovery.source_total_count,
         "pages_scanned": discovery.pages_scanned,
+        "complete_snapshot": complete_snapshot,
         "created": result.created,
         "updated": result.updated,
         "unchanged": result.unchanged,
@@ -140,6 +144,7 @@ class DoneBoundaryResult:
     reached_boundary: bool = False
     reached_max_pages: bool = False
     source_total_pages: int | None = None
+    requires_full_sync: bool = False
 
 
 def scan_done_known_boundary(
@@ -148,13 +153,14 @@ def scan_done_known_boundary(
     is_known_unchanged: Callable[[object], bool],
     known_boundary_count: int = 20,
     max_pages: int = 20,
+    overlap_pages: int = 0,
 ) -> DoneBoundaryResult:
     """Walk Done-list pages and stop at a stable known boundary (plan-0805-02 §2.3).
 
     Stop conditions (first match wins):
 
     1. OA's last page is reached;
-    2. ``known_boundary_count`` consecutive items are known and unchanged;
+    2. a stable known boundary survives the requested overlap pages;
     3. ``max_pages`` safety ceiling is hit (the caller should treat this as a
        partial scan and let the nightly full sync catch up).
     """
@@ -162,29 +168,60 @@ def scan_done_known_boundary(
     consecutive_known = 0
     pages_scanned = 0
     source_total_pages: int | None = None
+    seen = set()
+    boundary_page = None
+    previous_completed = None
+    unstable = False
+    totals = None
     for page_number in range(1, max_pages + 1):
         page = page_source(page_number)
         pages_scanned += 1
         source_total_pages = getattr(page, "source_total_pages", None)
+        source_count = getattr(page, "source_total_count", None)
+        observed = (source_total_pages, source_count)
+        if totals is None:
+            totals = observed
+        if observed != totals or (not page.items and not page.is_last_page):
+            unstable = True
         for item in page.items:
+            if item.oa_item_key in seen:
+                unstable = True
+                continue
+            seen.add(item.oa_item_key)
+            completed = getattr(item, "completed_at", None)
+            if completed is not None:
+                if previous_completed is not None and completed > previous_completed:
+                    unstable = True
+                previous_completed = completed
             if is_known_unchanged(item):
                 consecutive_known += 1
-                if consecutive_known >= known_boundary_count:
-                    return DoneBoundaryResult(
-                        new_items=new_items, pages_scanned=pages_scanned,
-                        reached_boundary=True, source_total_pages=source_total_pages,
-                    )
+                if consecutive_known >= known_boundary_count and boundary_page is None:
+                    boundary_page = page_number
             else:
                 consecutive_known = 0
+                if boundary_page is not None:
+                    unstable = True
+                    boundary_page = None
                 new_items.append(item)
         if page.is_last_page:
+            if source_count is not None and len(seen) != source_count:
+                unstable = True
+            if source_total_pages is not None and source_total_pages != pages_scanned:
+                unstable = True
             return DoneBoundaryResult(
                 new_items=new_items, pages_scanned=pages_scanned,
                 reached_boundary=False, source_total_pages=source_total_pages,
+                requires_full_sync=unstable,
+            )
+        if not unstable and boundary_page is not None and page_number >= boundary_page + overlap_pages:
+            return DoneBoundaryResult(
+                new_items=new_items, pages_scanned=pages_scanned,
+                reached_boundary=True, source_total_pages=source_total_pages,
             )
     return DoneBoundaryResult(
         new_items=new_items, pages_scanned=pages_scanned,
         reached_boundary=False, reached_max_pages=True, source_total_pages=source_total_pages,
+        requires_full_sync=True,
     )
 
 
@@ -370,6 +407,7 @@ def run_hourly_scan(engine, settings, *, headed: bool = False) -> dict:
                 is_known_unchanged=lambda item: _is_known_unchanged(known, item),
                 known_boundary_count=20,
                 max_pages=20,
+                overlap_pages=1,
             )
             enqueued = 0
             with Session(engine) as session:
@@ -393,8 +431,9 @@ def run_hourly_scan(engine, settings, *, headed: bool = False) -> dict:
                     "download_jobs_enqueued": enqueued,
                     "reached_boundary": boundary.reached_boundary,
                     "reached_max_pages": boundary.reached_max_pages,
+                    "requires_full_sync": boundary.requires_full_sync,
                 }
-                status = "partial" if boundary.reached_max_pages else "completed"
+                status = "partial" if boundary.requires_full_sync or not pending_summary["complete_snapshot"] else "completed"
                 run = session.get(Run, run_id)
                 close_scheduled_run(session, run, status, pending=pending_summary, done=done_summary)
                 session.commit()

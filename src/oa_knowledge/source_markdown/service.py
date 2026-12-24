@@ -5,15 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import tempfile
 from dataclasses import replace
-from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote
 import yaml
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session, object_session
 
 from oa_knowledge.archive.integrity import sha256_file
@@ -26,7 +24,7 @@ from oa_knowledge.db.models import (
     OAItem,
     ParseArtifact,
 )
-from oa_knowledge.markdown_export.publisher import IMAGE_LINK, publish_markdown
+from oa_knowledge.markdown_export.publisher import IMAGE_LINK, PublicationError
 from oa_knowledge.markdown_export.render import (
     SCHEMA_VERSION,
     ExportMetadata,
@@ -37,6 +35,7 @@ from oa_knowledge.markdown_export.service import (
     sanitize_parser_markdown,
 )
 from oa_knowledge.runtime_paths import resolve_cache_path, resolve_original_path
+from oa_knowledge.source_markdown.publication import publish_in_transaction
 
 
 class MissingParseProduct(FileNotFoundError):
@@ -47,7 +46,7 @@ def _active_artifact(session: Session, source: ArchivedFile) -> ParseArtifact | 
     content = session.get(ContentObject, source.content_object_id) if source.content_object_id else None
     if content and content.active_parse_artifact_id:
         artifact = session.get(ParseArtifact, content.active_parse_artifact_id)
-        if artifact and artifact.lifecycle_status == "valid":
+        if artifact and artifact.content_object_id == content.id and artifact.lifecycle_status == "valid":
             return artifact
     if source.content_object_id is None:
         return None
@@ -90,7 +89,6 @@ def _destination(settings: Settings, source: ArchivedFile, item: OAItem | None, 
         if rank > 1:
             name += f'_{rank}'
     from oa_knowledge.markdown_delivery import (
-        _classification_directory,
         _item_leaf,
         _package_directory,
     )
@@ -134,19 +132,6 @@ def _destination(settings: Settings, source: ArchivedFile, item: OAItem | None, 
     # classified delivery always takes the frozen-decision path above.
     year = str((item.initiated_at or item.completed_at).year) if (item.initiated_at or item.completed_at) else "年份待确认"
     return settings.markdown_root / "05_待确认" / year / _item_leaf(item) / f"{name}.md"
-
-
-def _document_classification(settings: Settings, source: ArchivedFile, item: OAItem | None):
-    from oa_knowledge.markdown_classification import classify_document
-    body = ""
-    session = object_session(source)
-    artifact = _active_artifact(session, source) if session else None
-    if artifact is not None:
-        product = _artifact_path(settings, artifact)
-        if product.is_file() and sha256_file(product) == artifact.product_sha256:
-            with product.open(encoding="utf-8") as stream:
-                body = stream.read(4000)
-    return classify_document(item.title if item else "", filename=source.original_name or "", body=body)
 
 
 def published_images_present(destination: Path, content: str) -> bool:
@@ -193,13 +178,52 @@ def _existing_is_current(record: MarkdownExport, artifact: ParseArtifact, destin
         return False
 
 
+def _index_delivery(session, settings, record, *, check_existing=False):
+    """Index the published library in the same transaction as the export."""
+    from oa_knowledge.archive_classification import CATEGORIES
+    from oa_knowledge.web.knowledge_search import MAX_DOCUMENT_BYTES, upsert_markdown_search_index
+
+    relative = PurePosixPath(record.markdown_relpath)
+    if (relative.parts[0] not in CATEGORIES.values()
+            and not relative.is_relative_to(settings.markdown_export.source_markdown_dir.as_posix())):
+        # Legacy classification directories are outside the searchable library.
+        return
+    if check_existing:
+        stat = (settings.workspace_root / record.markdown_relpath).stat()
+        if session.scalar(text(
+            "SELECT 1 FROM markdown_search_index WHERE export_id=:id AND markdown_relpath=:path "
+            "AND file_mtime_ns=:stamp AND file_size=:size"
+        ), {"id": record.id, "path": record.markdown_relpath, "stamp": stat.st_mtime_ns, "size": stat.st_size}):
+            return
+    result = upsert_markdown_search_index(session, settings, record.id, record.markdown_relpath)
+    if result is None and (settings.workspace_root / record.markdown_relpath).stat().st_size <= MAX_DOCUMENT_BYTES:
+        raise PublicationError("published Markdown is missing from the search index")
+
+
 def publish_active_artifact(
     session: Session,
     settings: Settings,
     source_file_id: int,
-    *, library_decision=None,
+    *, library_decision=None, required_engine: str | None = None,
+    expected_existing_sha256: str | None = None,
 ) -> MarkdownExport:
-    """Publish one active parse product without reading/parsing the original file."""
+    """Publish an active product. Only a reviewed digest permits repairing changed bytes."""
+    try:
+        return _publish_active_artifact(session, settings, source_file_id, library_decision,
+                                        required_engine, expected_existing_sha256)
+    except Exception:
+        # Keep all files, index rows and delivery facts in the caller's unit
+        # of work, including failures while validating a later attachment.
+        nested = session.get_nested_transaction()
+        if nested is not None:
+            nested.rollback()
+        else:
+            session.rollback()
+        raise
+
+
+def _publish_active_artifact(session, settings, source_file_id, library_decision,
+                             required_engine, expected_existing_sha256):
     source = session.get(ArchivedFile, source_file_id)
     if source is None or source.download_status != "verified" or not source.local_relpath:
         raise FileNotFoundError("verified source unavailable")
@@ -234,16 +258,25 @@ def publish_active_artifact(
     old_relpath = record.markdown_relpath if record else None
     old_sha256 = record.markdown_sha256 if record else None
     artifact = _active_artifact(session, source)
-    if artifact is not None and record is not None and _existing_is_current(record, artifact, destination):
-        return record
     if artifact is None:
         raise FileNotFoundError("valid parse artifact unavailable")
+    if required_engine is not None and artifact.engine != required_engine:
+        raise ValueError("active parse artifact engine mismatch")
+    content = session.get(ContentObject, source.content_object_id)
+    if not source.sha256 or source.sha256 != content.sha256 or artifact.source_sha256 != content.sha256:
+        raise ValueError("parse artifact source hash mismatch")
     parsed_path = _artifact_path(settings, artifact)
     if not parsed_path.is_file():
         raise MissingParseProduct("valid parse artifact file unavailable")
-    product_sha256 = sha256_file(parsed_path)
-    if artifact.product_sha256 and artifact.product_sha256 != product_sha256:
+    product_bytes = parsed_path.read_bytes()
+    if artifact.product_sha256 != hashlib.sha256(product_bytes).hexdigest():
         raise ValueError("parse artifact product hash mismatch")
+    if (record is not None and record.markdown_relpath == markdown_relpath
+            and _existing_is_current(record, artifact, destination)):
+        if expected_existing_sha256 is not None and expected_existing_sha256 != record.markdown_sha256:
+            raise PublicationError("existing Markdown differs from the expected digest")
+        _index_delivery(session, settings, record, check_existing=True)
+        return record
 
     record = record or MarkdownExport(
         source_file_id=source.id,
@@ -272,7 +305,11 @@ def publish_active_artifact(
     record.parse_config_hash = artifact.config_hash
     record.quality_score = artifact.quality_score
 
-    body = sanitize_parser_markdown(parsed_path.read_text(encoding="utf-8", errors="replace"))
+    verified_text = product_bytes.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+    del product_bytes
+    classification_excerpt = verified_text[:4000]
+    body = sanitize_parser_markdown(verified_text)
+    del verified_text
     # Exported OA forms reference this server UI icon rather than an attachment
     # image. Preserve a textual marker; never fetch the server resource.
     import re
@@ -296,67 +333,62 @@ def publish_active_artifact(
         page_count=page_map.get("page_count") if isinstance(page_map, dict) else None,
         page_map_available=bool(page_map),
     )
-    try:
-        from oa_knowledge.runtime_paths import ensure_owned_directory
-        staging = ensure_owned_directory(settings.cache_root / 'source-publish-staging')
-        with tempfile.TemporaryDirectory(prefix="oaradar-source-md-", dir=staging) as temp_name:
-            assets = Path(temp_name)
-            from oa_knowledge.source_markdown.image_assets import stage_parser_images
-            body = stage_parser_images(body, parsed_path, destination, assets)
-            has_assets = any(path.is_file() for path in assets.rglob("*"))
-            body = rewrite_parser_asset_links(body, destination, assets)
-            missing_images = '[图片未包含在解析结果中]' in body or '[图片未嵌入：' in body
-            if missing_images:
-                metadata = replace(metadata, parse_status='failed', last_error_code='MISSING_IMAGE_ASSET')
-            content = render_markdown(metadata, body)
-            from oa_knowledge.markdown_classification import VERSION
-            topic = _document_classification(settings, source, item)
-            header, rest = content[4:].split("\n---\n", 1)
-            frontmatter = yaml.safe_load(header)
-            frontmatter.update(document_category=topic.category, document_type=topic.document_type,
-                document_classification_rule=topic.rule_id, document_classification_version=VERSION,
-                document_classification_needs_review=topic.needs_review)
-            from oa_knowledge.archive_classification import CLASSIFIER_REVISION
-            from oa_knowledge.source_library import CLASSIFIER_IMPLEMENTATION_SHA256
-            from oa_knowledge.db.models import OAManifestItem, ArchiveClassificationPlan
-            frontmatter.update(tags=[topic.document_type] if not topic.needs_review else [], library_revision=CLASSIFIER_REVISION,
-                               library_implementation_sha256=CLASSIFIER_IMPLEMENTATION_SHA256)
-            plan = session.scalar(select(ArchiveClassificationPlan).where(ArchiveClassificationPlan.active.is_(True)))
-            manifest = session.scalar(select(OAManifestItem).where(OAManifestItem.oa_item_key == item.oa_item_key)) if item else None
-            if item:
-                frontmatter.update(oa_title=manifest.title if manifest else item.title,
-                    oa_initiated_at=manifest.initiated_at.isoformat() if manifest and manifest.initiated_at else None,
-                    oa_sender=manifest.sender if manifest else None)
-            if plan is not None and manifest is not None:
-                from oa_knowledge.source_library import classify_library_item
-                origin = classify_library_item(session,settings,manifest,plan=plan)
-                frontmatter.update({key:origin.get(key) for key in ("archive_category_id", "archive_organization",
-                    "archive_series", "related_publication_series", "archive_region", "archive_agency", "source_organizations", "archive_year", "classification_version", "classification_source",
-                    "classification_reason", "classification_status", "needs_review", "virtual_archive_path")})
-            content = "---\n" + yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False).rstrip() + "\n---\n" + rest
-            original_link = quote(os.path.relpath(resolve_original_path(settings, source.local_relpath), destination.parent), safe="/")
-            content = content.replace("## 文档内容\n", f"[查看原件]({original_link})\n\n## 文档内容\n", 1)
-            publish_markdown(destination, content, record.source_sha256, assets if has_assets else None)
+    from oa_knowledge.runtime_paths import ensure_owned_directory
+    staging = ensure_owned_directory(settings.cache_root / 'source-publish-staging')
+    with tempfile.TemporaryDirectory(prefix="oaradar-source-md-", dir=staging) as temp_name:
+        assets = Path(temp_name)
+        from oa_knowledge.source_markdown.image_assets import stage_parser_images
+        body = stage_parser_images(body, parsed_path, destination, assets)
+        has_assets = any(path.is_file() for path in assets.rglob("*"))
+        body = rewrite_parser_asset_links(body, destination, assets)
+        missing_images = '[图片未包含在解析结果中]' in body or '[图片未嵌入：' in body
+        if missing_images:
+            metadata = replace(metadata, parse_status='failed', last_error_code='MISSING_IMAGE_ASSET')
+        content = render_markdown(metadata, body)
+        from oa_knowledge.markdown_classification import VERSION
+        from oa_knowledge.markdown_classification import classify_document
+        topic = classify_document(item.title if item else "", filename=source.original_name or "",
+                                  body=classification_excerpt)
+        header, rest = content[4:].split("\n---\n", 1)
+        frontmatter = yaml.safe_load(header)
+        frontmatter.update(document_category=topic.category, document_type=topic.document_type,
+            document_classification_rule=topic.rule_id, document_classification_version=VERSION,
+            document_classification_needs_review=topic.needs_review)
+        from oa_knowledge.archive_classification import CLASSIFIER_REVISION
+        from oa_knowledge.source_library import CLASSIFIER_IMPLEMENTATION_SHA256
+        from oa_knowledge.db.models import OAManifestItem, ArchiveClassificationPlan
+        frontmatter.update(tags=[topic.document_type] if not topic.needs_review else [], library_revision=CLASSIFIER_REVISION,
+                           library_implementation_sha256=CLASSIFIER_IMPLEMENTATION_SHA256)
+        plan = session.scalar(select(ArchiveClassificationPlan).where(ArchiveClassificationPlan.active.is_(True)))
+        manifest = session.scalar(select(OAManifestItem).where(OAManifestItem.oa_item_key == item.oa_item_key)) if item else None
+        if item:
+            frontmatter.update(oa_title=manifest.title if manifest else item.title,
+                oa_initiated_at=manifest.initiated_at.isoformat() if manifest and manifest.initiated_at else None,
+                oa_sender=manifest.sender if manifest else None)
+        if plan is not None and manifest is not None:
+            from oa_knowledge.source_library import classify_library_item
+            origin = classify_library_item(session,settings,manifest,plan=plan)
+            frontmatter.update({key:origin.get(key) for key in ("archive_category_id", "archive_organization",
+                "archive_series", "related_publication_series", "archive_region", "archive_agency", "source_organizations", "archive_year", "classification_version", "classification_source",
+                "classification_reason", "classification_status", "needs_review", "virtual_archive_path")})
+        content = "---\n" + yaml.safe_dump(frontmatter, allow_unicode=True, sort_keys=False).rstrip() + "\n---\n" + rest
+        original_link = quote(os.path.relpath(resolve_original_path(settings, source.local_relpath), destination.parent), safe="/")
+        content = content.replace("## 文档内容\n", f"[查看原件]({original_link})\n\n## 文档内容\n", 1)
         record.status = "failed" if missing_images else "success"
-        record.markdown_sha256 = hashlib.sha256(content.encode("utf-8")).hexdigest()
-        record.assets_relpath = (
-            destination.with_name(destination.name.removesuffix(".md") + ".assets")
-            .relative_to(settings.workspace_root).as_posix()
-            if has_assets else None
-        )
+        record.assets_relpath = destination.with_suffix(".assets").relative_to(
+            settings.workspace_root).as_posix() if has_assets else None
         record.last_error_code = 'MISSING_IMAGE_ASSET' if missing_images else None
         record.last_error = 'Parser image assets unavailable; delivery incomplete.' if missing_images else None
-        record.generated_at = datetime.now(UTC)
-        if record.status == "success" and old_relpath and old_sha256:
-            from oa_knowledge.markdown_relocation import retire_rendered_output
-            retire_rendered_output(settings,old_relpath,old_sha256,record.markdown_relpath,record.markdown_sha256)
-        session.flush()
-        # The valid artifact is also classification evidence and the parse
-        # idempotency checkpoint. Publishing must not invalidate that cache.
-        return record
-    except Exception as exc:
-        record.status = "failed"
-        record.last_error_code = type(exc).__name__.upper()
-        record.last_error = str(exc)[:2000]
-        session.flush()
-        raise
+        publish_in_transaction(session, settings, record, content, assets if has_assets else None,
+                               old_relpath=old_relpath, old_sha256=old_sha256,
+                               expected_existing_sha256=expected_existing_sha256)
+    if record.status == "success":
+        _index_delivery(session, settings, record)
+    else:
+        session.execute(text("DELETE FROM markdown_search_index WHERE export_id=:id"), {"id": record.id})
+    if item is not None:
+        from oa_knowledge.web.delivery_facts import materialize_delivery_facts
+        materialize_delivery_facts(session, [item])
+    # The valid artifact is also classification evidence and the parse
+    # idempotency checkpoint. Publishing must not invalidate that cache.
+    return record

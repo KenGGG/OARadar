@@ -3,10 +3,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import hashlib
-import json
 import logging
 from pathlib import Path
-import shutil
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -229,8 +227,6 @@ def _migrate_one_item(session: Session, settings: Settings, item: OAItem) -> str
         raw_moved = True
         if _tree_fingerprint(new_raw) != source_fingerprint:
             raise OSError("archive fingerprint changed during migration")
-        old_md_rel = _markdown_item_rel(old_rel)
-        new_md_rel = _markdown_item_rel(new_rel)
         files = session.scalars(select(ArchivedFile).where(ArchivedFile.oa_item_id == item.id)).all()
         for row in files:
             row.local_relpath = _replace_prefix(row.local_relpath, old_rel.as_posix(), new_rel.as_posix())

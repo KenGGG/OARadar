@@ -8,4 +8,4 @@ Type=oneshot
 WorkingDirectory={{PROJECT_ROOT}}
 EnvironmentFile={{ENV_FILE}}
 # The oneshot only enqueues; the single OA Worker owns the browser profile.
-ExecStart=/usr/bin/flock -n %t/oaradar-nightly.lock {{UV_BIN}} run oa schedule enqueue nightly --config {{CONFIG_PATH}}
+ExecStart=/usr/bin/flock -n %t/oaradar-nightly.lock {{UV_BIN}} run oa schedule enqueue nightly --timer --config {{CONFIG_PATH}}

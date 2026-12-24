@@ -52,6 +52,38 @@ def test_overview_reads_delivery_evidence_once(config_file: Path) -> None:
     assert len(queries) == 1
 
 
+def test_overview_reads_manifest_and_pipeline_tasks_at_most_once(config_file: Path) -> None:
+    """Refreshing simple_status must not rescan oa_manifest_items or pipeline_tasks repeatedly."""
+    from sqlalchemy import Engine, event
+    from oa_knowledge.web.simple_status import simple_status
+
+    settings = load_settings(config_file)
+    settings.data_root.mkdir(parents=True, exist_ok=True)
+    upgrade_database(settings.database_path)
+    engine = create_db_engine(settings.database_path)
+    with Session(engine) as session:
+        _add_completed_item(session, "synthetic-single-scan")
+    manifest_queries: list[str] = []
+    task_queries: list[str] = []
+
+    def record(_connection, _cursor, statement, _parameters, _context, _many):
+        if "FROM oa_manifest_items" in statement and "oa_manifest_items.processing_status" in statement and "WHERE oa_manifest_items.oa_item_key" not in statement:
+            manifest_queries.append(statement)
+        if "FROM pipeline_tasks" in statement and "pipeline_tasks.logical_item_key IN" in statement:
+            task_queries.append(statement)
+
+    event.listen(Engine, "before_cursor_execute", record)
+    try:
+        result = simple_status(settings, engine=engine)
+    finally:
+        event.remove(Engine, "before_cursor_execute", record)
+        engine.dispose()
+
+    assert result["done"]["published_items"] == 1
+    assert len(manifest_queries) == 1
+    assert len(task_queries) == 1
+
+
 def _client(config_file: Path) -> TestClient:
     settings = load_settings(config_file)
     settings.data_root.mkdir(parents=True, exist_ok=True)

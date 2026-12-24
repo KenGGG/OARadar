@@ -27,6 +27,7 @@ dependencies = [
   "olefile>=0.47,<1",
   "pymupdf>=1.24",
   "uvicorn>=0.35,<1",
+  "mcp>=1.12,<2",
 ]
 
 [project.optional-dependencies]
@@ -38,6 +39,18 @@ oa = "oa_knowledge.cli:app"
 [tool.hatch.build.targets.wheel]
 packages = ["src/oa_knowledge"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"scripts/systemd/templates" = "oa_knowledge/ops/templates"
+
 [tool.pytest.ini_options]
 addopts = "-q --cov=oa_knowledge --cov-report=term-missing"
 testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "B", "UP", "S110"]
+ignore = ["E501", "E701", "E702"]

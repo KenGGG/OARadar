@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from oa_knowledge.archive.integrity import sha256_text
-from oa_knowledge.parsers.format_router import detect_format, parser_attempts
+from oa_knowledge.parsers.format_router import detect_format, parser_attempts, validate_docx_container
 
 logger = logging.getLogger(__name__)
 
@@ -110,9 +110,11 @@ def preflight(file_path: Path) -> dict:
             total_page_area = 0.0
             fonts: set[str] = set()
             empty_pages = 0
+            page_texts: list[str] = []
 
             for page in doc:
                 text = page.get_text("text")
+                page_texts.append(text)
                 chars_on_page = len(text.strip())
                 total_chars += chars_on_page
                 if chars_on_page == 0:
@@ -151,8 +153,8 @@ def preflight(file_path: Path) -> dict:
                 info["text_chars_per_page"] = round(total_chars / doc.page_count, 1)
 
             # Heuristic hints
-            info["has_tables_hint"] = total_chars > 100 and _detect_table_pattern(
-                file_path
+            info["has_tables_hint"] = total_chars > 100 and _detect_table_pattern_from_texts(
+                page_texts
             )
             info["has_large_images"] = (
                 info["image_area_ratio"] > 0.15 and info["has_embedded_text"] is False
@@ -165,27 +167,29 @@ def preflight(file_path: Path) -> dict:
     return info
 
 
+def _detect_table_pattern_from_texts(page_texts: list[str]) -> bool:
+    """Quick heuristic: look for pipe/table-like patterns in extracted page texts."""
+    for text in page_texts:
+        pipe_lines = sum(1 for line in text.split("\n") if line.count("|") >= 3)
+        if pipe_lines > 0:
+            return True
+        dash_lines = sum(
+            1
+            for line in text.split("\n")
+            if re.search(r"[+-]+\s+\|[+-]+\s+\|", line)
+        )
+        if dash_lines > 0:
+            return True
+    return False
+
+
 def _detect_table_pattern(file_path: Path) -> bool:
     """Quick heuristic: look for pipe/table-like patterns in extracted text."""
     try:
         import fitz
 
         with fitz.open(str(file_path)) as doc:
-            for page in doc:
-                text = page.get_text("text")
-                # Lines with repeated separators suggest tables
-                pipe_lines = sum(1 for line in text.split("\n") if line.count("|") >= 3)
-                if pipe_lines > 0:
-                    return True
-                # Alternating dash patterns
-                dash_lines = sum(
-                    1
-                    for line in text.split("\n")
-                    if re.search(r"[+-]+\s+\|[+-]+\s+\|", line)
-                )
-                if dash_lines > 0:
-                    return True
-            return False
+            return _detect_table_pattern_from_texts([page.get_text("text") for page in doc])
     except Exception:
         logger.debug("table pattern detection failed", exc_info=True)
         return False
@@ -217,6 +221,7 @@ def parse_file(
         raise FileNotFoundError(f"File not found: {file_path}")
 
     decision = detect_format(file_path)
+    validate_docx_container(file_path, decision)
 
     # Explicit engine override
     if engine:

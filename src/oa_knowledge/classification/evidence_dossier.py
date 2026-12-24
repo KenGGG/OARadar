@@ -24,9 +24,11 @@ from oa_knowledge.db.models import (
     ClassificationDecision,
     OAItem,
     OAManifestItem,
+    TitleReviewEvidence,
 )
 
 from .metadata_rules import normalize_person, configured_document_candidates
+from .document_layout import DocumentLayout, extract_document_layout
 from .schemas import PrivateClassificationConfig
 from .semantic_package_loader import DatabaseSemanticPackageLoader
 
@@ -60,6 +62,11 @@ class OAEvidenceDossier:
     primary_attachment: AttachmentEvidence | None
     primary_attachment_reason: str
     primary_attachment_conflict: bool
+    primary_product_sha256: str | None = None
+    layout: DocumentLayout | None = None
+    verified_header_issuers: tuple[str, ...] = ()
+    verified_header_fingerprint: str | None = None
+    verified_issuer_method: str | None = None
 
 def dossier_material_signature(dossier: OAEvidenceDossier) -> str:
     """Fingerprint verified source material without caching a classification label."""
@@ -67,6 +74,12 @@ def dossier_material_signature(dossier: OAEvidenceDossier) -> str:
         "item_key": dossier.oa_item_key,
         "title": dossier.title,
         "initiator": dossier.initiator,
+        "relay_from": dossier.relay_from,
+        "workflow_name": dossier.workflow_name,
+        "form_name": dossier.form_name,
+        "primary_file_id": dossier.primary_attachment.file_id if dossier.primary_attachment else None,
+        "primary_product_sha256": dossier.primary_product_sha256,
+        "verified_header_fingerprint": dossier.verified_header_fingerprint,
         "document_number": dossier.document_number,
         "no_attachment_confirmed": dossier.no_attachment_confirmed,
         "attachments": [
@@ -185,6 +198,7 @@ class DatabaseEvidenceDossierLoader:
         config: PrivateClassificationConfig,
     ) -> None:
         self._sessions = session_factory
+        self._settings = settings
         self._config = config
         self._text_loader = DatabaseSemanticPackageLoader(session_factory, settings)
 
@@ -232,6 +246,30 @@ class DatabaseEvidenceDossierLoader:
                 item.title, document_number, self._config
             )
             selection = select_primary_attachment(item.title, hint, attachments)
+            product_sha = None
+            header = None
+            if selection.attachment is not None:
+                from oa_knowledge.source_markdown.service import _active_artifact
+                primary = next(file for file in files if file.id == selection.attachment.file_id)
+                artifact = _active_artifact(session, primary)
+                if artifact and artifact.source_sha256 == primary.sha256:
+                    product_sha = artifact.product_sha256
+                if primary.file_role == "official_body" and not selection.conflict:
+                    from oa_knowledge.source_header_evidence import verified_primary_headers
+                    from oa_knowledge.title_screening import title_hash
+                    payload = session.scalar(select(TitleReviewEvidence.payload_json).where(
+                        TitleReviewEvidence.oa_item_key == oa_item_key,
+                        TitleReviewEvidence.title_sha256 == title_hash(item.title),
+                    ).order_by(TitleReviewEvidence.id.desc()).limit(1))
+                    review = json.loads(payload or "{}")
+                    header = verified_primary_headers(self._settings, [primary], review, {primary.id}, str.strip)
+                    if header is None and "verified_attachment_headers" not in review:
+                        from oa_knowledge.source_header_evidence import cached_header_record
+                        cached = cached_header_record(self._settings, primary.sha256)
+                        method = cached.get("method") if cached else None
+                        if method in ("visual_seal", "visual_imprint"):
+                            header = verified_primary_headers(self._settings, [primary], {}, {primary.id},
+                                                              str.strip, method=method)
 
             if not attachments:
                 selection = PrimaryAttachmentSelection(
@@ -243,10 +281,12 @@ class DatabaseEvidenceDossierLoader:
                 )
 
         selected = selection.attachment
+        layout = None
         if selected is not None and load_text:
             loaded = self._text_loader.load_file_text(selected.file_id)
             if loaded is not None:
                 text, content_sha = loaded
+                layout = extract_document_layout(text)
                 selected = AttachmentEvidence(
                     file_id=selected.file_id,
                     name=selected.name,
@@ -261,7 +301,7 @@ class DatabaseEvidenceDossierLoader:
                     selected if entry.file_id == selected.file_id else entry
                     for entry in attachments
                 )
-            else:
+            elif header is None:
                 selection = PrimaryAttachmentSelection(selected, "parse_failed", True)
 
         return OAEvidenceDossier(
@@ -280,6 +320,11 @@ class DatabaseEvidenceDossierLoader:
             primary_attachment=selected,
             primary_attachment_reason=selection.reason,
             primary_attachment_conflict=selection.conflict,
+            primary_product_sha256=product_sha,
+            layout=layout,
+            verified_header_issuers=tuple(header["names"]) if header else (),
+            verified_header_fingerprint=header["fingerprint"] if header else None,
+            verified_issuer_method=header["proofs"][0]["method"] if header else None,
         )
 
 
@@ -318,7 +363,7 @@ def _preliminary_origin_hint(
         return "internal"
     candidates = configured_document_candidates(evidence, config)
     if len(candidates) == 1:
-        return "internal" if candidates[0][1] == "澄川星达融资租赁有限公司" else "external"
+        return "internal" if candidates[0][1] == config.self_issuer else "external"
     if len(candidates) > 1:
         return None
     if re.search(r"文件传阅|传阅件|【传阅】", title):

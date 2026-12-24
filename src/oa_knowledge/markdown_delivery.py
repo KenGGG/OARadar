@@ -5,10 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
-import tempfile
 import unicodedata
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import quote
@@ -337,20 +335,11 @@ def publish_item_index(session: Session, settings, oa_item_key: str) -> Path:
         MarkdownExport.document_kind == "item_index",
         MarkdownExport.schema_version == SCHEMA_VERSION,
     ))
-    current = destination.is_file() and destination.read_text(encoding="utf-8") == content
-    if not current:
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        handle, temporary = tempfile.mkstemp(prefix=".oaradar-index-", dir=destination.parent)
-        try:
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                stream.write(content)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temporary, destination)
-        finally:
-            if os.path.exists(temporary):
-                os.unlink(temporary)
-    if record is not None and record.status == "success" and record.markdown_sha256 == content_hash:
+    old_relpath = record.markdown_relpath if record else None
+    old_sha256 = record.markdown_sha256 if record else None
+    if (record is not None and record.status == "success" and old_sha256 == content_hash
+            and old_relpath == destination.relative_to(settings.workspace_root).as_posix()
+            and destination.is_file() and sha256(destination.read_bytes()).hexdigest() == content_hash):
         return destination
     record = record or MarkdownExport(
         oa_item_id=item.id,
@@ -381,8 +370,8 @@ def publish_item_index(session: Session, settings, oa_item_key: str) -> Path:
     record.markdown_sha256 = content_hash
     record.last_error_code = None
     record.last_error = None
-    record.generated_at = datetime.now(UTC)
-    session.flush()
+    from oa_knowledge.source_markdown.publication import publish_in_transaction
+    publish_in_transaction(session, settings, record, content, old_relpath=old_relpath, old_sha256=old_sha256)
     return destination
 
 

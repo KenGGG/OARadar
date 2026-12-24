@@ -82,6 +82,33 @@ def test_corrupted_or_encrypted_source_is_terminal_not_retryable() -> None:
     assert terminal_source_error(RuntimeError("temporary parser outage")) is None
 
 
+def test_truncated_docx_is_recorded_as_terminal_by_archive_conversion(tmp_path: Path) -> None:
+    from sqlalchemy import select
+    from sqlalchemy.orm import Session
+
+    from oa_knowledge.config import Settings
+    from oa_knowledge.db.engine import create_db_engine
+    from oa_knowledge.db.migrate import upgrade_database
+    from oa_knowledge.db.models import MarkdownExport
+    from oa_knowledge.markdown_export.service import convert_archive
+
+    settings = Settings(app={"data_root": str(tmp_path)})
+    upgrade_database(settings.database_path)
+    source = settings.archive_root / "done" / "synthetic.docx"
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"PK\x03\x04truncated")
+
+    summary = convert_archive(settings)
+    assert (summary["total"], summary["unsupported"], summary["failed"]) == (1, 1, 0)
+    engine = create_db_engine(settings.database_path)
+    try:
+        with Session(engine) as session:
+            record = session.scalars(select(MarkdownExport)).one()
+            assert (record.status, record.last_error_code) == ("unsupported", "CORRUPTED_FILE")
+    finally:
+        engine.dispose()
+
+
 def test_parser_assets_are_rewritten_to_published_assets_directory(tmp_path: Path) -> None:
     assets = tmp_path / "parse"; (assets / "images").mkdir(parents=True); (assets / "images" / "synthetic.png").write_bytes(b"png")
     destination = tmp_path / "report.pdf.md"

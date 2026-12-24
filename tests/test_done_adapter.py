@@ -1,4 +1,5 @@
-import shutil
+import os
+from synthetic_browser import CHROME_EXECUTABLE, launch_chromium
 from pathlib import Path
 
 import pytest
@@ -7,7 +8,7 @@ from playwright.sync_api import sync_playwright
 from oa_knowledge.collector.done import DoneAdapter
 
 pytestmark = pytest.mark.skipif(
-    shutil.which("google-chrome") is None,
+    not CHROME_EXECUTABLE and os.environ.get("OARADAR_BROWSER_TESTS") != "1",
     reason="requires a local google-chrome binary",
 )
 
@@ -21,7 +22,7 @@ def test_done_adapter_parses_text_identifier_and_columns() -> None:
     </tr></table>
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/usr/bin/google-chrome", headless=True)
+        browser = launch_chromium(playwright)
         page = browser.new_page()
         page.set_content(f"<iframe srcdoc=\"{html.replace(chr(34), '&quot;')}\"></iframe>")
         frame = next(frame for frame in page.frames if frame != page.main_frame)
@@ -47,7 +48,7 @@ def test_done_adapter_paginates_and_reconciles_source_totals() -> None:
       <tr><td><input name='workitemId' value='4'></td><td>D</td><td>2026-07-01</td><td>2026-07-03</td><td>S</td><td></td><td>协同</td></tr>`">next</a>
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/usr/bin/google-chrome", headless=True)
+        browser = launch_chromium(playwright)
         page = browser.new_page(); page.set_content(html)
         adapter = DoneAdapter(page); adapter.open_list = lambda: page.main_frame
         result = adapter.discover_pages(4, max_pages=2)
@@ -68,7 +69,7 @@ def test_done_discovery_separates_scanned_rows_from_accepted_manifest() -> None:
     </tbody></table>
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/usr/bin/google-chrome", headless=True)
+        browser = launch_chromium(playwright)
         page = browser.new_page(); page.set_content(html)
         adapter = DoneAdapter(page); adapter.open_list = lambda: page.main_frame
         result = adapter.discover_pages(2, accept=lambda item: item.workitem_id_text != "2", max_pages=1)
@@ -86,7 +87,7 @@ def test_done_discovery_deduplicates_workitem_ids_before_query_count() -> None:
     </tbody></table>
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/usr/bin/google-chrome", headless=True)
+        browser = launch_chromium(playwright)
         page = browser.new_page(); page.set_content(html)
         adapter = DoneAdapter(page); adapter.open_list = lambda: page.main_frame
         result = adapter.discover_pages(2, max_pages=1)
@@ -125,7 +126,7 @@ def test_done_adapter_searches_title_and_verifies_workitem_id() -> None:
     <table><tbody id='rows'><tr><td><input name='workitemId' value='other'></td><td>其他事项</td></tr></tbody></table>
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/usr/bin/google-chrome", headless=True)
+        browser = launch_chromium(playwright)
         page = browser.new_page(); page.set_content(html)
         adapter = DoneAdapter(page); adapter.open_list = lambda: page.main_frame
         located_id = adapter.search_for_item("【文件传阅】目标事项(由合成人原发)", "target-1")
@@ -143,7 +144,7 @@ def test_done_adapter_returns_oa_structured_detail_link_for_hidden_columns() -> 
     </script>
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/usr/bin/google-chrome", headless=True)
+        browser = launch_chromium(playwright)
         page = browser.new_page(); page.set_content(html)
         adapter = DoneAdapter(page); adapter._done_frame = lambda: page.main_frame
         link = adapter.detail_link_for_item("target-1")
@@ -161,7 +162,7 @@ def test_locate_item_uses_id_across_pages_without_title_search():
     this.className='pNext disabled'">next</a>
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/usr/bin/google-chrome", headless=True)
+        browser = launch_chromium(playwright)
         page = browser.new_page()
         page.set_content(html)
         adapter = DoneAdapter(page)
@@ -177,7 +178,7 @@ def test_detail_click_finds_workitem_inside_iframe():
     html = """<table><tr><td><input name='workitemId' value='target'></td>
     <td abbr='subject' onclick='parent.clicked=true'>二次办理合成事项</td></tr></table>"""
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/usr/bin/google-chrome", headless=True)
+        browser = launch_chromium(playwright)
         page = browser.new_page()
         page.set_content(f'<iframe srcdoc="{html}"></iframe>')
         adapter = CollaborationDetailAdapter(page)
@@ -193,7 +194,7 @@ def test_detail_click_finds_workitem_inside_iframe():
 def test_legacy_associated_edoc_without_assdoc_wrapper_is_discovered():
     from oa_knowledge.collector.detail import CollaborationDetailAdapter
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/usr/bin/google-chrome", headless=True)
+        browser = launch_chromium(playwright)
         page = browser.new_page()
         page.set_content('''<div id="attachment2AreaDoc1"><div id="attachmentDiv_1234567890123456789">
         <a onclick="openDetailURL('/seeyon/edocController.do?method=detailIFrame')">合成公文</a>
@@ -213,7 +214,7 @@ def test_navigation_uses_actual_page_number_after_list_reopens() -> None:
       document.querySelector('#rows').innerHTML=`<tr><td><input name='workitemId' value='page-2'></td></tr>`">next</a>
     """
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(executable_path="/usr/bin/google-chrome", headless=True)
+        browser = launch_chromium(playwright)
         page = browser.new_page(); page.set_content(html)
         adapter = DoneAdapter(page); adapter.open_list = lambda: page.main_frame
         adapter._current_list_page = 99

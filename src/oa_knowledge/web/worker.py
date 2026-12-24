@@ -1,48 +1,41 @@
 from __future__ import annotations
 
 import json
-import hashlib
+import logging
 import os
 import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from sqlalchemy import and_, case, func, or_, select
-from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.orm import Session
+from sqlalchemy.exc import OperationalError
 
 from oa_knowledge.config import Settings
 from oa_knowledge.archive import atomic_write_bytes
 from oa_knowledge.constants import BatchStatus, LEASE_TTL
-from oa_knowledge.db.engine import create_db_engine
-from oa_knowledge.db.models import ArchivedFile, BatchItem, CollectionBatch, ExclusionPolicy, ItemOccurrence, ItemSnapshot, MarkdownQueueControl, MarkdownTask, NotificationDelivery, OAItem, OAManifestItem, OnlineAuditRun, OperationEvent, OperationJob, ParseArtifact, ParseJob, PipelineTask, ReviewEntry, SourceAttachment, SummaryVersion
+from oa_knowledge.code_revision import package_fingerprint
+from oa_knowledge.db.engine import acquire_claim_writer, create_db_engine, schema_revision
+from oa_knowledge.db.models import ArchivedFile, BatchItem, CollectionBatch, ExclusionPolicy, OAItem, OAManifestItem, OperationEvent, OperationJob, PipelineTask, ReviewEntry
 from oa_knowledge.production_pipeline import ProductionQueue
+from oa_knowledge.resources import PipelineResourceBusyError
 from oa_knowledge.ops.audit import audit_database
 from oa_knowledge.source_roles import MARKDOWN_SOURCE_ROLES
 from oa_knowledge.ops.capacity import capacity_report
+from oa_knowledge.web.archive_maintenance_jobs import ArchiveMaintenanceHandlers
+from oa_knowledge.web.done_manifest_jobs import DoneManifestHandlers
+from oa_knowledge.web.pending_jobs import PendingJobHandlers
+from oa_knowledge.web.local_delivery_jobs import LocalDeliveryHandlers
+from oa_knowledge.web.online_audit_jobs import OnlineAuditHandlers
 from oa_knowledge.web.cli_runner import run_cli
 from oa_knowledge.web.status import _apply_policy_to_pending, execute_archive_job
 
 
-ONLINE_AUDIT_BATCH_SIZE = 25
-ONLINE_AUDIT_BATCH_SECONDS = 60
 ONLINE_AUDIT_YIELD = timedelta(seconds=5)
 PIPELINE_HEARTBEAT_SECONDS = 60
-
-
-class PipelineResourceBusyError(RuntimeError):
-    """A durable pipeline resource lease is currently held elsewhere."""
-
-
-def _pump_stream(stream, buffer: list[str]) -> None:
-    try:
-        for line in stream:
-            buffer.append(line)
-    finally:
-        stream.close()
 
 
 def _has_verified_attachment(session: Session, oa_item_key: str) -> bool:
@@ -58,62 +51,7 @@ def _has_verified_attachment(session: Session, oa_item_key: str) -> bool:
     return count > 0
 
 
-@dataclass(frozen=True)
-class ManifestRetrySnapshot:
-    """Durable facts for one immutable manifest-retry target list."""
-
-    total: int
-    success: int
-    failed: int
-    pending_keys: tuple[str, ...]
-
-    @property
-    def progress_current(self) -> int:
-        return self.success + self.failed
-
-    @property
-    def complete(self) -> bool:
-        return not self.pending_keys and self.failed == 0 and self.progress_current == self.total
-
-
-def _run_piped(command: list[str], cwd: Path, poll_callback, poll_interval: float = 5.0):
-    """Run a subprocess with PIPEd stdout/stderr.
-
-    The pipes are drained on background threads so a chatty child cannot fill the
-    OS pipe buffer (~64KB) and deadlock the parent while it polls. Returns
-    ``(returncode, stdout, stderr)``.
-    """
-    process = subprocess.Popen(
-        command, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )
-    stdout_buf: list[str] = []
-    stderr_buf: list[str] = []
-    out_thread = threading.Thread(target=_pump_stream, args=(process.stdout, stdout_buf), daemon=True)
-    err_thread = threading.Thread(target=_pump_stream, args=(process.stderr, stderr_buf), daemon=True)
-    out_thread.start()
-    err_thread.start()
-    while process.poll() is None:
-        if poll_callback() is False:
-            # Download completion APIs can wait indefinitely. The parent owns
-            # the durable checkpoint and can stop only its own child tree.
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
-            else:
-                process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-            break
-        time.sleep(poll_interval)
-    process.wait()
-    out_thread.join()
-    err_thread.join()
-    return process.returncode, "".join(stdout_buf), "".join(stderr_buf)
-
-
-class OperationWorker:
+class OperationWorker(PendingJobHandlers, LocalDeliveryHandlers, OnlineAuditHandlers, ArchiveMaintenanceHandlers, DoneManifestHandlers):
     """Single durable worker for Web-enqueued OA read-only operations."""
 
     def __init__(self, settings: Settings, config_path: Path | None = None) -> None:
@@ -122,6 +60,8 @@ class OperationWorker:
         self.owner = f"worker-{os.getpid()}"
         self.engine = create_db_engine(settings.database_path)
         self.production_queue = ProductionQueue(self.engine)
+        self._runtime_version = None
+        self._last_heartbeat = None
 
     def close(self) -> None:
         self.engine.dispose()
@@ -130,54 +70,6 @@ class OperationWorker:
         except PermissionError:
             if os.name != "nt":
                 raise
-
-    @staticmethod
-    def _retry_progress(total_targets: int, resumed: int, completed_after_resume: int) -> int:
-        return min(total_targets, resumed + completed_after_resume)
-
-    def _manifest_retry_snapshot(self, job_id: int) -> ManifestRetrySnapshot:
-        """Return retry progress from target facts, never from a list offset."""
-        terminal = {"downloaded", "no_attachment", "skipped"}
-        failed_statuses = {"download_failed", "auth_required", "depth_limit_reached", "partial"}
-        with Session(self.engine) as session:
-            job = session.get(OperationJob, job_id)
-            if job is None:
-                raise LookupError(f"manifest retry job {job_id} is missing")
-            parameters = json.loads(job.parameters_json or "{}")
-            keys = tuple(parameters.get("oa_item_keys") or ())
-            source_status = parameters.get("source_status")
-            started_at = job.started_at
-            rows = {
-                row.oa_item_key: row
-                for row in session.scalars(select(OAManifestItem).where(
-                    OAManifestItem.oa_item_key.in_(keys),
-                ))
-            }
-
-        success = 0
-        failed = 0
-        pending: list[str] = []
-        for key in keys:
-            row = rows.get(key)
-            if row is None:
-                failed += 1
-                continue
-            attempted = bool(started_at and row.last_retry_at and row.last_retry_at >= started_at)
-            if row.processing_status in terminal:
-                if (
-                    row.processing_status == "no_attachment"
-                    and source_status == "no_attachment"
-                    and not attempted
-                ):
-                    pending.append(key)
-                    continue
-                success += 1
-                continue
-            if attempted and row.processing_status in failed_statuses:
-                failed += 1
-            else:
-                pending.append(key)
-        return ManifestRetrySnapshot(len(keys), success, failed, tuple(pending))
 
     @staticmethod
     def _completed_scan_progress(pending: dict, done: dict) -> tuple[int, int]:
@@ -252,6 +144,8 @@ class OperationWorker:
             ).limit(1))
         if desktop_collection_waiting is not None:
             return False
+        if self._awaiting_download(now):
+            return False
         # Keep verified migration ahead of historical Markdown work. During an
         # unfinished audit this is a cheap no-op; after completion it creates
         # the durable migration job before history can be claimed.
@@ -320,6 +214,31 @@ class OperationWorker:
             self._finish(job_id, "failed", f"worker_exception_{type(exc).__name__}")
         return True
 
+    def _awaiting_download(self, now: datetime) -> bool:
+        """Leave the browser slot free across the daily inventory/download handoff."""
+        try:
+            daily = json.loads((self.settings.runtime_root / "daily-done.json").read_text(encoding="utf8"))
+            if not isinstance(daily, dict):
+                return False
+            if daily.get("phase") != "inventory" or daily.get("status") not in ("syncing", "waiting"):
+                return False
+            age = (now - datetime.fromisoformat(daily["heartbeat_at"])).total_seconds()
+            if not 0 <= age <= max(120, self.settings.daily_done.poll_seconds * 3):
+                return False
+            identity = int(daily["inventory_job_id"])
+        except (OSError, KeyError, ValueError, TypeError):
+            return False
+        with Session(self.engine) as session:
+            if session.scalar(select(OperationJob.id).where(
+                OperationJob.job_type != "online_audit", OperationJob.status.in_(("queued", "running")),
+            ).limit(1)) is not None:
+                return False
+            return session.scalar(select(OperationJob.id).where(
+                OperationJob.id == identity,
+                OperationJob.job_type == "done_inventory",
+                OperationJob.status == "completed",
+            )) is not None
+
     @staticmethod
     def _job_activity(job_type: str) -> str:
         return {
@@ -354,237 +273,6 @@ class OperationWorker:
         state = browser.login_with_saved_credentials(30)
         self._write_runtime_status("working", "OA 登录已验证，正在继续当前任务")
         return state
-
-    def _execute_verified_archive_migration(self, job_id: int) -> None:
-        """Move one restart-safe batch after online evidence has passed."""
-        from oa_knowledge.archive_migration_campaign import (
-            eligible_legacy_done_ids,
-            migration_review_count,
-        )
-        from oa_knowledge.archive_reconciliation import migrate_archive_item_by_id
-
-        with Session(self.engine) as session:
-            job = session.get(OperationJob, job_id)
-            if job is None or job.status not in {"queued", "running"}:
-                return
-            params = json.loads(job.parameters_json or "{}")
-            audit_run_id = int(params["audit_run_id"])
-            audit = session.get(OnlineAuditRun, audit_run_id)
-            if audit is None or audit.status != "completed":
-                job.status = "paused"
-                job.last_error_code = "WAITING_FOR_ONLINE_AUDIT"
-                job.lease_owner = None
-                job.lease_expires_at = None
-                self._event(
-                    session, job, "verified_archive_migration_waiting",
-                    "paused", {"reason": "online_audit_reopened"},
-                )
-                session.commit()
-                return
-
-            control = session.get(MarkdownQueueControl, 1)
-            if control is None:
-                control = MarkdownQueueControl(id=1, paused=True)
-                session.add(control)
-                params.setdefault("markdown_was_paused", False)
-            else:
-                params.setdefault("markdown_was_paused", bool(control.paused))
-                control.paused = True
-            job.parameters_json = json.dumps(params, sort_keys=True)
-
-            active_markdown = session.scalar(select(func.count()).select_from(MarkdownTask).where(
-                MarkdownTask.status == "running",
-            )) or 0
-            active_pipeline = session.scalar(select(func.count()).select_from(PipelineTask).where(
-                PipelineTask.status == "running",
-            )) or 0
-            if active_markdown or active_pipeline:
-                job.status = "queued"
-                job.parameters_json = json.dumps(params, sort_keys=True)
-                job.heartbeat_at = datetime.now(timezone.utc)
-                job.lease_owner = None
-                job.lease_expires_at = None
-                session.commit()
-                return
-
-            job.status = "running"
-            job.started_at = job.started_at or datetime.now(timezone.utc)
-            failed_ids = {int(value) for value in params.get("failed_item_ids", [])}
-            item_ids = eligible_legacy_done_ids(
-                session, audit_run_id, exclude_ids=failed_ids, limit=25,
-            )
-            session.commit()
-
-        migrated = 0
-        new_failed_ids: list[int] = []
-        for item_id in item_ids:
-            try:
-                with Session(self.engine) as item_session:
-                    migrate_archive_item_by_id(item_session, self.settings, item_id)
-                migrated += 1
-            except (FileNotFoundError, FileExistsError, OSError, ValueError):
-                new_failed_ids.append(item_id)
-                with Session(self.engine) as review_session:
-                    exists = review_session.scalar(select(ReviewEntry.id).where(
-                        ReviewEntry.kind == "archive_path_migration",
-                        ReviewEntry.item_id == item_id,
-                        ReviewEntry.status == "pending",
-                    ).limit(1))
-                    if exists is None:
-                        review_session.add(ReviewEntry(
-                            kind="archive_path_migration",
-                            item_id=item_id,
-                            details_json=json.dumps({
-                                "reason_code": "ARCHIVE_MIGRATION_REVIEW_REQUIRED",
-                            }),
-                            status="pending",
-                        ))
-                        review_session.commit()
-
-        with Session(self.engine) as session:
-            job = session.get(OperationJob, job_id)
-            if job is None:
-                return
-            params = json.loads(job.parameters_json or "{}")
-            failed_ids = {int(value) for value in params.get("failed_item_ids", [])}
-            failed_ids.update(new_failed_ids)
-            params["failed_item_ids"] = sorted(failed_ids)
-            params["processed"] = int(params.get("processed", 0)) + len(item_ids)
-            params["migrated"] = int(params.get("migrated", 0)) + migrated
-            params["failed"] = len(failed_ids)
-            remaining = eligible_legacy_done_ids(
-                session, int(params["audit_run_id"]), exclude_ids=failed_ids, limit=1,
-            )
-            job.progress_current = int(params["processed"])
-            job.parameters_json = json.dumps(params, sort_keys=True)
-            now = datetime.now(timezone.utc)
-            job.heartbeat_at = now
-            if remaining:
-                job.status = "queued"
-                job.lease_owner = None
-                job.lease_expires_at = None
-                session.commit()
-                return
-
-            params["review_required"] = migration_review_count(
-                session, int(params["audit_run_id"]),
-            ) + len(failed_ids)
-            params["historical_released_tasks"] = (
-                self.production_queue.release_verified_historical_tasks(
-                    int(params["audit_run_id"]), session=session,
-                )
-            )
-            params["historical_review_tasks"] = (
-                self.production_queue.finalize_ineligible_historical_tasks(
-                    int(params["audit_run_id"]), session=session,
-                )
-            )
-            job.parameters_json = json.dumps(params, sort_keys=True)
-            control = session.get(MarkdownQueueControl, 1)
-            if control is not None:
-                control.paused = bool(params.get("markdown_was_paused", False))
-            job.status = "completed"
-            job.finished_at = now
-            job.last_error_code = None
-            job.lease_owner = None
-            job.lease_expires_at = None
-            self._event(session, job, "verified_archive_migration_finished", "completed", {
-                "migrated": params["migrated"],
-                "failed": params["failed"],
-                "review_required": params["review_required"],
-                "historical_released_tasks": params["historical_released_tasks"],
-                "historical_review_tasks": params["historical_review_tasks"],
-            })
-            session.commit()
-
-    def _execute_data_governance(self, job_id: int) -> None:
-        """Execute one filesystem-heavy governance action outside HTTP requests."""
-        from oa_knowledge.data_governance.quarantine import purge_run, quarantine_run, restore_run
-        from oa_knowledge.data_governance.service import build_cleanup_plan
-        from oa_knowledge.integrity_reconciliation import classify_integrity_issues, persist_integrity_summary
-
-        with Session(self.engine) as session:
-            job = session.get(OperationJob, job_id)
-            if job is None or job.status not in {"queued", "running"}:
-                return
-            parameters = json.loads(job.parameters_json)
-            job.status = "running"
-            job.started_at = job.started_at or datetime.now(timezone.utc)
-            session.commit()
-        action = parameters["action"]
-        if action == "integrity_audit":
-            result = classify_integrity_issues(self.settings, self.engine)
-            summary = {
-                "total": result.total,
-                "issue_counts": result.issue_counts,
-                "reason_counts": result.reason_counts,
-            }
-            persist_integrity_summary(
-                self.engine, result, run_key=f"integrity-reconciliation:{job_id}",
-            )
-        elif action == "plan":
-            result = build_cleanup_plan(
-                self.settings, self.engine, categories=set(parameters["categories"]),
-            )
-            summary = {
-                "action": action, "run_id": result.run_id,
-                "candidate_count": result.candidate_count,
-                "candidate_bytes": result.candidate_bytes,
-            }
-        else:
-            run_id = int(parameters["run_id"])
-            if action == "quarantine":
-                result = quarantine_run(self.settings, self.engine, run_id)
-            elif action == "restore":
-                result = restore_run(self.settings, self.engine, run_id)
-            elif action == "purge":
-                result = purge_run(
-                    self.settings, self.engine, run_id,
-                    confirmation=str(parameters.get("confirmation", "")),
-                )
-            else:
-                raise ValueError("unsupported data-governance action")
-            summary = {
-                "action": action, "run_id": run_id,
-                "succeeded_count": result.succeeded_count,
-                "skipped_count": result.skipped_count,
-                "failed_count": result.failed_count,
-                "processed_bytes": result.processed_bytes,
-            }
-        with Session(self.engine) as session:
-            job = session.get(OperationJob, job_id)
-            if job is not None:
-                job.parameters_json = json.dumps(summary, sort_keys=True)
-                session.commit()
-        self._finish(job_id, "completed", None)
-
-    def _execute_archive_date_reconcile(self, job_id: int) -> None:
-        from oa_knowledge.archive_reconciliation import reconcile_item
-        from oa_knowledge.db.models import OAItem
-        with Session(self.engine) as session:
-            job = session.get(OperationJob, job_id)
-            if not job or job.status not in {"queued", "running"}:
-                return
-            job.status = "running"; job.started_at = job.started_at or datetime.now(timezone.utc); session.commit()
-        with Session(self.engine) as session:
-            ids = list(session.scalars(select(OAItem.id).where(OAItem.source_channel == "done", OAItem.archive_relpath.is_not(None)).order_by(OAItem.id)))
-        migrated = failed = processed = 0
-        for item_id in ids:
-            with Session(self.engine) as session:
-                job = session.get(OperationJob, job_id)
-                if not job or job.status == "paused":
-                    return
-                try:
-                    result = reconcile_item(session, self.settings, item_id)
-                    session.commit(); migrated += result.status == "migrated"
-                except (FileNotFoundError, FileExistsError, ValueError) as exc:
-                    session.rollback(); failed += 1
-                    job = session.get(OperationJob, job_id); job.last_error_code = type(exc).__name__.upper(); session.commit()
-                processed += 1
-                job = session.get(OperationJob, job_id)
-                job.parameters_json = json.dumps({"processed": processed, "total": len(ids), "migrated": migrated, "failed": failed})
-                job.heartbeat_at = datetime.now(timezone.utc); session.commit()
-        self._finish(job_id, "completed", None)
 
     def _execute_scheduled_scan(self, job_id: int) -> None:
         """Run a scheduled Pending/Done scan as a durable worker job (plan-0806-1 §2.3).
@@ -683,129 +371,6 @@ class OperationWorker:
             })
             session.commit()
 
-    def _execute_online_audit(self, job_id: int) -> None:
-        from oa_knowledge.resources import ResourceCoordinator
-        coordinator = ResourceCoordinator(self.engine)
-        lease = coordinator.acquire('oa_browser', self.owner, ttl_seconds=1800, uses_local_gpu=False)
-        if lease is None:
-            with Session(self.engine) as session:
-                job = session.get(OperationJob, job_id)
-                if job:
-                    job.status = 'queued'
-                    job.lease_owner = None
-                    job.lease_expires_at = None
-                    job.finished_at = None
-                    session.commit()
-            return
-        try:
-            self._execute_online_audit_with_browser(job_id)
-        finally:
-            coordinator.release(lease, self.owner)
-
-    def _execute_online_audit_with_browser(self, job_id: int) -> None:
-        from oa_knowledge.collector.browser import BrowserSession, LoginState
-        from oa_knowledge.collector.detail import CollaborationDetailAdapter
-        from oa_knowledge.db.models import OnlineAuditRun
-        from oa_knowledge.online_audit import ATTACHMENT_ROLES, AuditObservation, execute_audit, fail_audit, fingerprint_attachments
-        with Session(self.engine) as session:
-            run = session.scalar(select(OnlineAuditRun).where(OnlineAuditRun.job_id == job_id))
-            if run is None:
-                self._finish(job_id, "failed", "audit_run_not_found"); return
-            run_id = run.id
-            job = session.get(OperationJob, job_id)
-            inventory_only = bool(json.loads(job.parameters_json or '{}').get('inventory_only')) if job else False
-            if job:
-                job.status = "running"; job.started_at = job.started_at or datetime.now(timezone.utc)
-                session.commit()
-        with BrowserSession(self.settings, headed=False) as browser:
-            if self._verify_oa_login(browser) != LoginState.AUTHENTICATED:
-                fail_audit(self.settings, run_id, "OA_AUTH_EXPIRED")
-                self._finish(job_id, "failed", "OA_AUTH_EXPIRED")
-                return
-            if browser.page is None:
-                raise RuntimeError("browser page is not available")
-            # Strict verification deliberately downloads fresh OA bytes instead
-            # of resolving from the local archive cache. The capture remains in
-            # memory and never overwrites an existing original.
-            verification_adapter = (CollaborationDetailAdapter(browser.page, inventory_only=True)
-                                    if inventory_only else CollaborationDetailAdapter(browser.page))
-
-            def inspect(item) -> AuditObservation:
-                if not item.workitem_id_text:
-                    raise RuntimeError("OA item identifier unavailable")
-                try:
-                    capture = verification_adapter.capture_direct(
-                        browser.base_url, item.workitem_id_text,
-                        max_depth=self.settings.collector.max_attachment_depth,
-                        total_timeout_seconds=self.settings.online_audit.item_timeout_seconds,
-                        download_timeout_seconds=self.settings.online_audit.download_timeout_seconds,
-                    )
-                except LookupError:
-                    if not inventory_only:
-                        raise
-                    # An unavailable generic summary is not proof of an empty
-                    # inventory. Try the actual Done-list link, still metadata
-                    # only, before requiring manual access checks.
-                    from oa_knowledge.collector.done import DoneAdapter
-                    from oa_knowledge.cli import _oa_detail_url
-                    with Session(self.engine) as db:
-                        manifest = db.get(OAManifestItem, item.manifest_item_id)
-                        page_number = manifest.list_page
-                    listing = DoneAdapter(browser.page, f'{browser.base_url}{self.settings.browser.done_list_path}')
-                    listing.open_list()
-                    located = listing.locate_item(page_number, item.title, item.workitem_id_text, self.settings.collector.list_page_delay_seconds)
-                    link = listing.detail_link_for_item(located)
-                    capture = verification_adapter.capture(
-                        located, direct_url=_oa_detail_url(browser.base_url, link) if link else None,
-                        max_depth=self.settings.collector.max_attachment_depth,
-                        total_timeout_seconds=self.settings.online_audit.item_timeout_seconds,
-                        download_timeout_seconds=self.settings.online_audit.download_timeout_seconds,
-                    )
-                if any(
-                    issue.get("kind") == "capture_timeout"
-                    for issue in capture.capture_issues
-                ):
-                    raise TimeoutError("online audit item capture timed out")
-                if inventory_only:
-                    from oa_knowledge.online_audit import observe_inventory_capture, resolve_inventory_alias
-                    return observe_inventory_capture(capture, resolve_alias=lambda alias, candidates, container:
-                        resolve_inventory_alias(self.settings, self.engine, item.oa_item_key, alias, candidates, container))
-                attachments = list(capture.attachments)
-                for container in capture.related_containers:
-                    attachments.extend(container.attachments)
-                by_key = {}
-                for attachment in attachments:
-                    if attachment.file_role not in ATTACHMENT_ROLES:
-                        continue
-                    digest = hashlib.sha256(attachment.content).hexdigest() if attachment.content is not None else None
-                    by_key.setdefault(attachment.attachment_key, (
-                        attachment.file_role, attachment.attachment_key,
-                        attachment.size_bytes, digest,
-                    ))
-                inventory_hash, content_hash = fingerprint_attachments(list(by_key.values()))
-                depth_limit = any(container.has_unvisited_children for container in capture.related_containers)
-                depth_limit = depth_limit or any(
-                    issue.get("kind") == "depth_limit_reached" for issue in capture.capture_issues
-                )
-                return AuditObservation(
-                    recognized_attachments=len(by_key),
-                    online_inventory_sha256=inventory_hash,
-                    online_content_sha256=content_hash,
-                    depth_limit_reached=depth_limit,
-                    attachment_evidence=tuple(by_key.values()),
-                )
-
-            try:
-                execute_audit(
-                    self.settings, run_id,
-                    inspect_item=inspect,
-                    max_items=ONLINE_AUDIT_BATCH_SIZE,
-                    max_seconds=ONLINE_AUDIT_BATCH_SECONDS,
-                )
-            except Exception:
-                fail_audit(self.settings, run_id, "AUDIT_WORKER_ERROR")
-                raise
-
     def _execute_done_incremental(self, job_id: int) -> None:
         command = [sys.executable, "-m", "oa_knowledge.cli", "manifest", "refresh-head", "--max-pages", "3"]
         if self.config_path is not None:
@@ -851,7 +416,8 @@ class OperationWorker:
                     # lease. Keep that lease alive with its owning task so a
                     # daily scan cannot open the same Chrome profile midway.
                     self._heartbeat_pipeline_browser(task.id)
-                except Exception:
+                except (OSError, OperationalError):
+                    logging.getLogger(__name__).debug("pipeline lease heartbeat deferred", exc_info=True)
                     # The business task remains authoritative; a transient
                     # SQLite contention will be retried on the next heartbeat.
                     continue
@@ -910,606 +476,6 @@ class OperationWorker:
             heartbeat_stop.set()
             heartbeat_thread.join(timeout=1)
 
-    def _pipeline_attachment_inventory(self, task: PipelineTask) -> None:
-        from oa_knowledge.pipeline import ParsePipeline
-        with Session(self.engine) as session:
-            manifest = session.scalar(select(OAManifestItem).where(
-                OAManifestItem.oa_item_key == task.logical_item_key,
-            ))
-            if manifest is not None and (
-                manifest.processing_status == "skipped"
-                or (manifest.matched_exclusion_keyword or "").strip()
-            ):
-                self.production_queue.complete(task.id, self.owner)
-                return
-            item = session.scalar(select(OAItem).where(OAItem.oa_item_key == task.logical_item_key))
-            if item is None:
-                raise FileNotFoundError("archived item is missing")
-            files = session.scalars(select(ArchivedFile).where(
-                ArchivedFile.oa_item_id == item.id,
-                ArchivedFile.download_status == "verified",
-                ArchivedFile.local_relpath.is_not(None),
-            ).order_by(ArchivedFile.id)).all()
-            files = self._historical_source_files(files)
-            pipeline = ParsePipeline(self.settings, self.engine)
-            enqueued = sum(pipeline.enqueue(file.id, session=session) is not None for file in files)
-        if not files:
-            self.production_queue.advance(task.id, self.owner, "classify")
-            return
-        self.production_queue.advance(task.id, self.owner, "parse", progress_current=0, progress_total=enqueued)
-
-    @staticmethod
-    def _historical_source_files(files):
-        return [
-            file for file in files
-            if file.file_role in MARKDOWN_SOURCE_ROLES
-        ]
-
-    def _pipeline_parse(self, task: PipelineTask) -> None:
-        from oa_knowledge.pipeline import ParsePipeline
-        with Session(self.engine) as session:
-            item = session.scalar(select(OAItem).where(OAItem.oa_item_key == task.logical_item_key))
-            if item is None:
-                raise FileNotFoundError("archived item is missing")
-            files = session.scalars(select(ArchivedFile).where(ArchivedFile.oa_item_id == item.id).order_by(ArchivedFile.id)).all()
-            source_ids = [file.id for file in self._historical_source_files(files)]
-            requested = json.loads(task.payload_json or '{}').get('repair_file_ids')
-            if isinstance(requested, list) and all(type(value) is int for value in requested):
-                source_ids = [value for value in source_ids if value in set(requested)]
-            all_jobs = session.scalars(
-                select(ParseJob).where(ParseJob.file_id.in_(source_ids)).order_by(ParseJob.id.desc())
-            ).all() if source_ids else []
-            latest_by_file = {}
-            for job in all_jobs:
-                latest_by_file.setdefault(job.file_id, job)
-            jobs = list(latest_by_file.values())
-            queued = next((job for job in jobs if job.status == "queued"), None)
-            completed = sum(job.status == "completed" for job in jobs)
-            failed = sum(job.status == "failed" for job in jobs)
-        if queued is not None:
-            try:
-                ParsePipeline(self.settings, self.engine).run(queued.id)
-            except Exception as exc:
-                if not self._handle_nonfatal_parse_error(queued.id, exc):
-                    raise
-            self.production_queue.advance(task.id, self.owner, "parse", progress_current=completed + 1, progress_total=len(jobs))
-            return
-        if failed:
-            self.production_queue.fail(task.id, self.owner, "PARSE_FAILED", f"{failed} parse jobs failed", recoverable=True)
-            return
-        self.production_queue.advance(task.id, self.owner, "source_publish", progress_current=completed, progress_total=len(jobs))
-
-    def _pipeline_source_publish(self, task: PipelineTask) -> None:
-        from oa_knowledge.parsers.eligibility import evaluate_eligibility
-        from oa_knowledge.source_markdown.service import publish_active_artifact
-        from oa_knowledge.storage_paths import resolve_data_path
-
-        with Session(self.engine) as session:
-            item = session.scalar(select(OAItem).where(OAItem.oa_item_key == task.logical_item_key))
-            if item is None:
-                self.production_queue.fail(
-                    task.id, self.owner, "ARCHIVED_ITEM_MISSING", "archived item is missing", recoverable=False,
-                )
-                return
-            files = self._historical_source_files(session.scalars(select(ArchivedFile).where(
-                ArchivedFile.oa_item_id == item.id,
-                ArchivedFile.download_status == "verified",
-                ArchivedFile.local_relpath.is_not(None),
-            ).order_by(ArchivedFile.id)).all())
-            publishable_files = []
-            retry_required = False
-            for source in files:
-                try:
-                    source_path = resolve_data_path(
-                        self.settings.data_root,
-                        source.local_relpath,
-                        allowed_prefixes=("originals",),
-                    )
-                except ValueError:
-                    self.production_queue.fail(
-                        task.id, self.owner, "UNSAFE_SOURCE_PATH", "source path is unsafe", recoverable=False,
-                    )
-                    return
-                valid_artifact = session.scalar(select(ParseArtifact.id).where(
-                    ParseArtifact.content_object_id == source.content_object_id,
-                    ParseArtifact.lifecycle_status == "valid",
-                ).limit(1)) if source.content_object_id is not None else None
-                if valid_artifact is not None:
-                    publishable_files.append(source)
-                    continue
-                skipped = session.scalar(select(ParseJob.id).where(
-                    ParseJob.file_id == source.id,
-                    ParseJob.status == "skipped",
-                ).limit(1)) is not None
-                rejected = session.scalar(
-                    select(ParseArtifact.id)
-                    .join(ParseJob, ParseArtifact.parse_job_id == ParseJob.id)
-                    .where(
-                        ParseJob.file_id == source.id,
-                        ParseArtifact.lifecycle_status == "rejected",
-                    )
-                    .limit(1)
-                ) is not None
-                eligibility = evaluate_eligibility(source_path)
-                if skipped or (
-                    not eligibility.eligible
-                    and eligibility.routing_hint == "review"
-                ):
-                    # Unsupported is a terminal per-file conversion outcome;
-                    # it is rendered in the item index, not sent to Review.
-                    continue
-                if rejected:
-                    self.production_queue.fail(
-                        task.id, self.owner, "PARSE_QUALITY_REJECTED", "parse artifact rejected",
-                        recoverable=False,
-                    )
-                    return
-                retry_required = True
-            if retry_required:
-                self.production_queue.advance(
-                    task.id, self.owner, "attachment_inventory",
-                    progress_current=0, progress_total=len(files),
-                )
-                return
-            # Classification chooses the final directory.  Do not publish a
-            # transient unclassified copy and move it later.
-        self.production_queue.advance(
-            task.id, self.owner, "classify", progress_current=0, progress_total=len(files),
-        )
-
-    def _pipeline_classify(self, task: PipelineTask) -> None:
-        from oa_knowledge.markdown_delivery import require_current_classified_decision
-        from oa_knowledge.source_markdown.service import MissingParseProduct, publish_active_artifact
-
-        from oa_knowledge.db.models import ArchiveClassificationPlan, OAManifestItem
-        with Session(self.engine) as session:
-            plan=session.scalar(select(ArchiveClassificationPlan).where(ArchiveClassificationPlan.active.is_(True)))
-            if plan is not None:
-                from oa_knowledge.source_library import classify_library_item
-                manifest=session.scalar(select(OAManifestItem).where(OAManifestItem.oa_item_key==task.logical_item_key))
-                item=session.scalar(select(OAItem).where(OAItem.oa_item_key==task.logical_item_key))
-                if manifest is not None and item is not None:
-                    excluded=manifest.processing_status=='skipped' or bool(manifest.matched_exclusion_keyword)
-                    decision=classify_library_item(session,self.settings,manifest,'skip' if excluded else 'download',plan=plan)
-                    if not excluded:
-                        for source in session.scalars(select(ArchivedFile).where(ArchivedFile.oa_item_id==item.id,
-                                ArchivedFile.download_status=='verified',ArchivedFile.content_object_id.is_not(None))):
-                            if session.scalar(select(ParseArtifact.id).where(ParseArtifact.content_object_id==source.content_object_id,
-                                    ParseArtifact.lifecycle_status=='valid').limit(1)) is not None:
-                                try:
-                                    publish_active_artifact(session,self.settings,source.id,library_decision=decision)
-                                except MissingParseProduct:
-                                    session.rollback()
-                                    self.production_queue.advance(
-                                        task.id, self.owner, "attachment_inventory"
-                                    )
-                                    return
-                    session.commit()
-                    if excluded:self.production_queue.complete(task.id,self.owner)
-                    else:self.production_queue.advance(task.id,self.owner,'index_publish')
-                    return
-
-        status = self._classify_archived_item(task.logical_item_key)
-        if status == "excluded":
-            self.production_queue.complete(task.id, self.owner)
-            return
-        if status == "needs_review":
-            self.production_queue.fail(
-                task.id, self.owner, "CLASSIFICATION_NEEDS_REVIEW",
-                "classification requires confirmation before Markdown publication",
-                recoverable=False,
-            )
-            return
-        with Session(self.engine) as session:
-            try:
-                require_current_classified_decision(session, task.logical_item_key)
-            except ValueError:
-                self.production_queue.fail(
-                    task.id, self.owner, "CLASSIFICATION_BLOCKED",
-                    "current classification does not permit Markdown delivery", recoverable=False,
-                )
-                return
-            item = session.scalar(select(OAItem).where(OAItem.oa_item_key == task.logical_item_key))
-            files = [] if item is None else [
-                source for source in self._historical_source_files(session.scalars(select(ArchivedFile).where(
-                    ArchivedFile.oa_item_id == item.id,
-                    ArchivedFile.download_status == "verified",
-                    ArchivedFile.local_relpath.is_not(None),
-                ).order_by(ArchivedFile.id)).all())
-                if source.content_object_id is not None and session.scalar(select(ParseArtifact.id).where(
-                    ParseArtifact.content_object_id == source.content_object_id,
-                    ParseArtifact.lifecycle_status == "valid",
-                ).limit(1)) is not None
-            ]
-            try:
-                for source in files:
-                    publish_active_artifact(session, self.settings, source.id)
-                session.commit()
-            except (FileNotFoundError, ValueError):
-                session.rollback()
-                self.production_queue.advance(task.id, self.owner, "attachment_inventory")
-                return
-        self.production_queue.advance(task.id, self.owner, "index_publish")
-
-    def _classify_archived_item(self, oa_item_key: str) -> str:
-        """Use the durable classifier for a newly archived Done item once."""
-        from oa_knowledge.classification.private_config import (
-            load_private_classification_config,
-            PrivateConfigError,
-        )
-        from oa_knowledge.classification.service import (
-            ClassificationService,
-            CreateClassificationRun,
-        )
-        from oa_knowledge.db.models import ClassificationDecision
-        from oa_knowledge.classification.per_item_classifier import CLASSIFIER_VERSION
-        from oa_knowledge.classification.evidence_dossier import DatabaseEvidenceDossierLoader, dossier_material_signature
-
-        with Session(self.engine) as session:
-            manifest = session.scalar(select(OAManifestItem).where(
-                OAManifestItem.oa_item_key == oa_item_key,
-            ))
-            if manifest is None:
-                raise FileNotFoundError("archived item is missing its manifest")
-            if manifest.processing_status == "skipped" or (manifest.matched_exclusion_keyword or "").strip():
-                return "excluded"
-            current = session.scalar(select(ClassificationDecision).where(
-                ClassificationDecision.oa_item_key == oa_item_key,
-                ClassificationDecision.is_current.is_(True),
-            ))
-        if self.settings.classification_private_dir is None:
-            raise PrivateConfigError("classification private configuration is unavailable")
-        loaded = load_private_classification_config(self.settings.classification_private_dir)
-        if current is not None and current.manual_locked:
-            return current.classification_status
-        factory = sessionmaker(self.engine, expire_on_commit=False)
-        service = ClassificationService(factory, loaded.config)
-        material_signature = (
-            dossier_material_signature(DatabaseEvidenceDossierLoader(factory, self.settings, loaded.config)(oa_item_key, load_text=False))
-            if current is not None else "initial"
-        )
-        reason = json.loads(current.classification_reason_json or "{}") if current is not None else {}
-        if current is not None and current.classification_status == "classified" and (
-            current.private_config_sha256 == loaded.config_sha256 and current.rule_version == CLASSIFIER_VERSION
-            and reason.get("material_signature") == material_signature
-        ):
-            return current.classification_status
-        if current is None or current.private_config_sha256 != loaded.config_sha256 or current.rule_version != CLASSIFIER_VERSION or reason.get("material_signature") != material_signature:
-            run_key = hashlib.sha256(
-                f"{oa_item_key}:{loaded.config_sha256}:{CLASSIFIER_VERSION}:{material_signature}".encode("utf-8")
-            ).hexdigest()[:48]
-            request = CreateClassificationRun(
-                run_id=f"pipeline-{run_key}",
-                run_kind="incremental",
-                manifest_sha256=hashlib.sha256(oa_item_key.encode("utf-8")).hexdigest(),
-                exclusion_policy_sha256=hashlib.sha256(b"pipeline-exclusion-v1").hexdigest(),
-                rule_version=CLASSIFIER_VERSION,
-                schema_version="classification-v1",
-                prompt_version="internal-business-v1",
-                model_name=self.settings.llm.model,
-                private_config_sha256=loaded.config_sha256,
-                target_keys=(oa_item_key,),
-            )
-            ref = service.create_run(request)
-            service.process_next(ref.run_id, limit=1)
-        decision = service.refine_current_dossier(oa_item_key, self.settings)
-        return decision.classification_status
-
-    def _pipeline_index_publish(self, task: PipelineTask) -> None:
-        from oa_knowledge.markdown_delivery import publish_item_index
-
-        with Session(self.engine) as session:
-            publish_item_index(session, self.settings, task.logical_item_key)
-            session.commit()
-        self.production_queue.complete(task.id, self.owner)
-
-    def _pipeline_curation(self, task: PipelineTask) -> None:
-        from oa_knowledge.curation.service import run_curation
-
-        result = run_curation(
-            self.settings, self.engine, limit=1, oa_item_key=task.logical_item_key,
-        )
-        if result.failed:
-            self.production_queue.fail(
-                task.id, self.owner, "CURATION_FAILED", "local curation failed", recoverable=True,
-            )
-            return
-        self.production_queue.complete(task.id, self.owner)
-
-    @staticmethod
-    def _nonfatal_parse_error(exc: Exception) -> bool:
-        return type(exc).__name__ in {"UnsupportedFormatException", "FileConversionException"}
-
-    def _handle_nonfatal_parse_error(self, job_id: int, exc: Exception) -> bool:
-        needs_review = isinstance(exc, RuntimeError) and str(exc) == 'word_scan_layout_requires_review'
-        unsupported = isinstance(exc, RuntimeError) and str(exc).startswith((
-            'archive_entry_unsupported:', 'ofd_page_requires_ocr',
-            'ofd_composite_objects_need_review', 'ofd_annotation_images_need_review',
-            'ofd_annotation_requires_ocr', 'ofd_annotation_page_missing',
-            'ofd_member_size_limit',
-        ))
-        if not self._nonfatal_parse_error(exc) and not unsupported and not needs_review:
-            return False
-        with Session(self.engine) as session:
-            job = session.get(ParseJob, job_id)
-            if job is not None:
-                job.status = "skipped"
-                job.error_code = str(exc).split(':', 1)[0] if unsupported or needs_review else "unsupported_format"
-                if needs_review:
-                    from oa_knowledge.db.models import ReviewEntry
-                    if session.scalar(select(ReviewEntry.id).where(
-                        ReviewEntry.file_id == job.file_id, ReviewEntry.kind == job.error_code,
-                        ReviewEntry.status == 'pending',
-                    )) is None:
-                        source = session.get(ArchivedFile, job.file_id)
-                        session.add(ReviewEntry(kind=job.error_code, file_id=job.file_id,
-                            item_id=source.oa_item_id if source else None,
-                            details_json=json.dumps({'source': 'libreoffice_parser', 'conversion_incomplete': True})))
-                session.commit()
-        return True
-
-    def _pipeline_pending_detail(self, task: PipelineTask) -> None:
-        from oa_knowledge.collector.browser import BrowserSession, LoginState
-        from oa_knowledge.collector.detail import CollaborationDetailAdapter
-        from oa_knowledge.collector.pending import PendingAdapter
-        from oa_knowledge.db.models import ItemOccurrence
-        from oa_knowledge.pending_archive import persist_pending_capture
-        from oa_knowledge.resources import ResourceCoordinator
-        payload = json.loads(task.payload_json or "{}")
-        with Session(self.engine) as session:
-            occurrence = session.get(ItemOccurrence, int(payload["occurrence_id"]))
-            if occurrence is None or not occurrence.affair_id_text:
-                self.production_queue.fail(task.id, self.owner, "PENDING_IDENTITY_INCOMPLETE", "missing affair id", recoverable=False)
-                return
-            occurrence_key, affair_id = occurrence.occurrence_key, occurrence.affair_id_text
-        coordinator = ResourceCoordinator(self.engine); lease_owner = f"{self.owner}:pending:{task.id}"
-        lease = coordinator.acquire("oa_browser", lease_owner, ttl_seconds=600, uses_local_gpu=False)
-        if lease is None:
-            raise PipelineResourceBusyError("OA browser is busy")
-        try:
-            with BrowserSession(self.settings, headed=False) as browser:
-                if self._verify_oa_login(browser) != LoginState.AUTHENTICATED:
-                    self.production_queue.fail(task.id, self.owner, "OA_AUTH_EXPIRED", "saved OA session is not authenticated", recoverable=True)
-                    return
-                if browser.page is None:
-                    raise RuntimeError("browser page is not available")
-                capture = CollaborationDetailAdapter(browser.page).capture(
-                    affair_id, max_depth=self.settings.collector.max_attachment_depth,
-                    total_timeout_seconds=self.settings.collector.attachment_total_timeout_seconds,
-                    download_timeout_seconds=self.settings.collector.download_timeout_seconds,
-                    direct_url=PendingAdapter.detail_url(browser.base_url, affair_id),
-                )
-            with Session(self.engine) as session:
-                persist_pending_capture(session, occurrence_key, capture, self.settings.data_root); session.commit()
-        finally:
-            coordinator.release(lease, lease_owner)
-        self.production_queue.advance(task.id, self.owner, "pending_parse")
-
-    def _pipeline_pending_parse(self, task: PipelineTask) -> None:
-        from oa_knowledge.pipeline import ParsePipeline
-        with Session(self.engine) as session:
-            snapshot = session.scalar(select(ItemSnapshot).where(
-                ItemSnapshot.logical_item_id == task.logical_item_id,
-            ).order_by(ItemSnapshot.id.desc()).limit(1))
-            source_ids = list(session.scalars(select(SourceAttachment.source_file_id).where(
-                SourceAttachment.snapshot_id == snapshot.id,
-                SourceAttachment.source_file_id.is_not(None),
-                SourceAttachment.download_status == "verified",
-            ))) if snapshot else []
-            pipeline = ParsePipeline(self.settings, self.engine)
-            for file_id in source_ids:
-                pipeline.enqueue(file_id, session=session)
-            session.commit()
-            jobs = session.scalars(select(ParseJob).where(ParseJob.file_id.in_(source_ids)).order_by(ParseJob.id)).all() if source_ids else []
-            retry_limit = min(task.max_attempts, 3)
-            if task.attempts < retry_limit:
-                for job in jobs:
-                    if job.status == "failed" and job.attempts < retry_limit:
-                        job.status = "queued"
-                        job.error_code = None
-                session.commit()
-            queued = next((job for job in jobs if job.status == "queued"), None)
-        if queued is not None:
-            try:
-                ParsePipeline(self.settings, self.engine).run(queued.id)
-            except Exception as exc:
-                if self._handle_nonfatal_parse_error(queued.id, exc):
-                    pass
-                elif task.attempts < retry_limit:
-                    raise
-                else:
-                    with Session(self.engine) as session:
-                        job = session.get(ParseJob, queued.id)
-                        if job is not None:
-                            job.status = "failed"
-                            job.error_code = "parse_unavailable"
-                            session.commit()
-            self.production_queue.advance(task.id, self.owner, "pending_parse")
-            return
-        self.production_queue.advance(task.id, self.owner, "pending_summary")
-
-    def _pipeline_pending_summary(self, task: PipelineTask) -> None:
-        from oa_knowledge.pending_summary import summarize_pending
-        summarize_pending(self.settings, self.engine, int(task.logical_item_key))
-        # Notification delivery is decoupled from the OA capture pipeline. The
-        # notify flag decides whether the summary advances into the delivery
-        # stage (notify=True) or is considered complete as-is (notify=False,
-        # e.g. the first-deploy baseline). A requested notification must never
-        # advance into an unsupported stage.
-        payload = json.loads(task.payload_json or "{}")
-        if payload.get("notify", True):
-            self.production_queue.advance(task.id, self.owner, "notify_feishu")
-        else:
-            self.production_queue.complete(task.id, self.owner)
-
-    def _pipeline_notify_feishu(self, task: PipelineTask) -> None:
-        from oa_knowledge.collector.pending import PendingAdapter
-        from oa_knowledge.config import validate_feishu_runtime_config
-        from oa_knowledge.notifications.feishu_service import FeishuService, apply_delivery_result
-        from oa_knowledge.pending_summary import PendingSummary
-
-        logical_item_id = int(task.logical_item_key)
-        payload = json.loads(task.payload_json or "{}")
-
-        # Honor feishu.enabled and fail loudly on misconfiguration. Never treat
-        # a broken config as a successful send (plan-0805-02 §1.1).
-        state = validate_feishu_runtime_config(self.settings)
-        if state == "disabled":
-            self.production_queue.complete(task.id, self.owner)
-            return
-        if state != "ready":
-            safe_error = {
-                "missing_webhook": "feishu webhook not configured",
-                "missing_secret": "feishu signing secret not configured",
-                "invalid_webhook": "feishu webhook URL is invalid",
-            }.get(state, "feishu misconfigured")
-            self.production_queue.fail(
-                task.id, self.owner, "FEISHU_MISCONFIGURED", safe_error, recoverable=False
-            )
-            return
-
-        service = FeishuService(self.settings)
-
-        with Session(self.engine) as session:
-            version = session.scalar(
-                select(SummaryVersion).where(
-                    SummaryVersion.logical_item_id == logical_item_id,
-                    SummaryVersion.summary_kind == "pending",
-                    SummaryVersion.status == "current",
-                ).order_by(SummaryVersion.version.desc()).limit(1)
-            )
-            if version is None:
-                self.production_queue.fail(task.id, self.owner, "PENDING_SUMMARY_MISSING", "no current pending summary", recoverable=False)
-                return
-            summary = PendingSummary.model_validate_json(version.structured_json)
-
-            occurrence = None
-            occurrence_id = payload.get("occurrence_id")
-            if occurrence_id is not None:
-                occurrence = session.get(ItemOccurrence, int(occurrence_id))
-            if occurrence is None:
-                occurrence = session.scalar(select(ItemOccurrence).where(
-                    ItemOccurrence.logical_item_id == logical_item_id,
-                    ItemOccurrence.channel == "pending",
-                ).order_by(ItemOccurrence.id.desc()).limit(1))
-            title = (occurrence.title if occurrence else None) or summary.matter_type or f"待办 {logical_item_id}"
-            sender = occurrence.sender if occurrence else None
-            current_node = occurrence.current_node if occurrence else None
-            deadline_text = occurrence.deadline_text if occurrence else None
-            detail_url = occurrence.detail_url if (occurrence and occurrence.detail_url) else None
-            if not detail_url and occurrence and occurrence.affair_id_text:
-                detail_url = PendingAdapter.detail_url(self.settings.browser.base_url, occurrence.affair_id_text)
-
-            idem_key = f"feishu:pending:{logical_item_id}:{version.input_hash}"
-            existing = session.scalar(select(NotificationDelivery).where(
-                NotificationDelivery.idempotency_key == idem_key,
-            ))
-            if existing is not None and existing.status == "sent":
-                session.expunge(existing)
-                self.production_queue.advance(task.id, self.owner, "pending_cleanup")
-                return
-            if existing is not None and existing.status in {"sending", "unknown"}:
-                if existing.status == "sending":
-                    existing.status = "unknown"
-                    existing.error_code = "delivery_outcome_unknown"
-                    existing.last_error = "worker stopped while Feishu delivery was in progress"
-                    existing.next_retry_at = None
-                    session.commit()
-                self.production_queue.fail(
-                    task.id, self.owner, "FEISHU_OUTCOME_UNKNOWN",
-                    "Feishu delivery may have succeeded; verify before retrying",
-                    recoverable=False,
-                )
-                return
-            delivery = existing or NotificationDelivery(
-                logical_item_id=logical_item_id,
-                snapshot_id=version.snapshot_id,
-                channel="feishu",
-                notification_type="pending_summary",
-                idempotency_key=idem_key,
-                status="queued",
-            )
-            delivery.channel = "feishu"
-            delivery.notification_type = "pending_summary"
-            delivery.attempts = (delivery.attempts or 0) + 1
-            delivery.status = "sending"
-            session.add(delivery)
-            session.commit()
-
-        result = service.send_pending_summary(
-            summary,
-            title=title,
-            sender=sender or "",
-            current_node=current_node or "",
-            deadline_text=deadline_text or "",
-            detail_url=detail_url or "",
-        )
-        now = datetime.now(timezone.utc)
-        with Session(self.engine) as session:
-            delivery = session.scalar(select(NotificationDelivery).where(
-                NotificationDelivery.idempotency_key == idem_key,
-            ))
-            if delivery is None:
-                delivery = NotificationDelivery(
-                    logical_item_id=logical_item_id,
-                    snapshot_id=version.snapshot_id,
-                    channel="feishu",
-                    notification_type="pending_summary",
-                    idempotency_key=idem_key,
-                )
-                session.add(delivery)
-            apply_delivery_result(delivery, result, now)
-            session.commit()
-
-        # A successful send advances to the independent cleanup stage. A
-        # retryable transport error is re-queued (with backoff) by the queue;
-        # anything else is parked for manual retry so we never blindly re-push
-        # an uncertain delivery (§3.2).
-        if result.status == "sent":
-            self.production_queue.advance(task.id, self.owner, "pending_cleanup")
-        else:
-            self.production_queue.fail(
-                task.id, self.owner, "FEISHU_SEND_FAILED",
-                result.safe_error or "feishu delivery failed", recoverable=result.retryable,
-            )
-
-    def _pipeline_pending_cleanup(self, task: PipelineTask) -> None:
-        from oa_knowledge.pending_cleanup import CLEANED, perform_cleanup
-
-        payload = json.loads(task.payload_json or "{}")
-        occurrence_id = payload.get("occurrence_id")
-        with Session(self.engine) as session:
-            occurrence = session.get(ItemOccurrence, occurrence_id) if occurrence_id is not None else session.scalar(
-                select(ItemOccurrence).where(
-                    ItemOccurrence.logical_item_id == int(task.logical_item_key),
-                    ItemOccurrence.channel == "pending",
-                ).order_by(ItemOccurrence.id.desc()).limit(1)
-            )
-            if occurrence is None:
-                self.production_queue.fail(task.id, self.owner, "PENDING_OCCURRENCE_MISSING", "pending occurrence missing", recoverable=False)
-                return
-            if occurrence.cleanup_status == CLEANED:
-                self.production_queue.complete(task.id, self.owner)
-                return
-            try:
-                perform_cleanup(
-                    session, occurrence, self.settings, datetime.now(timezone.utc),
-                    retry_failed=True,
-                )
-                session.commit()
-            except ValueError as exc:
-                session.rollback()
-                self.production_queue.fail(task.id, self.owner, "PENDING_CLEANUP_NOT_READY", str(exc), recoverable=True)
-                return
-            except Exception as exc:  # cleanup stores its failure status for retry
-                # ``perform_cleanup`` records ``cleanup_failed`` before it
-                # raises. Persist that ledger state; rolling back here would
-                # turn a retry into an opaque repeated failure.
-                session.commit()
-                self.production_queue.fail(task.id, self.owner, "PENDING_CLEANUP_FAILED", type(exc).__name__, recoverable=True)
-                return
-        self.production_queue.complete(task.id, self.owner)
-
     def _pipeline_oa_resync(self, task: PipelineTask) -> None:
         """Re-sync a single cleaned Pending item's display columns from OA.
 
@@ -1531,7 +497,7 @@ class OperationWorker:
         if lease is None:
             raise PipelineResourceBusyError("OA browser is busy")
         try:
-            found = resync_pending_item_from_oa(self.settings, self.engine, int(occurrence_id))
+            resync_pending_item_from_oa(self.settings, self.engine, int(occurrence_id))
         finally:
             coordinator.release(lease, f"{self.owner}:oa-resync:{task.id}")
         self.production_queue.complete(task.id, self.owner)
@@ -1546,7 +512,7 @@ class OperationWorker:
         files are queued for Markdown export, and the task advances to
         ``attachment_inventory`` for parsing/knowledge extraction.
         """
-        from oa_knowledge.cli import _oa_detail_url, verified_attachment_resolver
+        from oa_knowledge.collector.capture_support import _oa_detail_url, verified_attachment_resolver
         from oa_knowledge.collector.browser import BrowserSession, LoginState
         from oa_knowledge.collector.detail import AuthRequiredError, CollaborationDetailAdapter
         from oa_knowledge.collector.done import DoneAdapter
@@ -1706,11 +672,7 @@ class OperationWorker:
                 manifest.last_error = None
                 session.commit()
 
-        markdown_key = f"markdown:{task.logical_item_key}:{result.content_signature}:v1"
-        self.production_queue.enqueue(
-            "markdown_delivery", task.logical_item_key, "attachment_inventory", markdown_key,
-            payload={"archive_content_signature": result.content_signature, "local_delivery": True},
-        )
+        self.production_queue.enqueue_delivery(task.logical_item_key, result.content_signature)
         self.production_queue.complete(task.id, self.owner)
 
     def _pipeline_done_knowledge(self, task: PipelineTask) -> None:
@@ -1724,185 +686,6 @@ class OperationWorker:
             self.production_queue.fail(task.id, self.owner, "PARSE_QUALITY_REJECTED", type(exc).__name__, recoverable=False)
             return
         self.production_queue.complete(task.id, self.owner)
-
-    def _execute_full_manifest(self, job_id: int) -> None:
-        """Run the page pipeline while publishing durable DB progress to Web."""
-        with Session(self.engine) as session:
-            job = session.get(OperationJob, job_id)
-            if job is None or job.status not in {"queued", "running"}:
-                return
-            job.status = "running"
-            job.started_at = job.started_at or datetime.now(timezone.utc)
-            job.heartbeat_at = datetime.now(timezone.utc)
-            job.lease_expires_at = job.heartbeat_at + LEASE_TTL
-            job.progress_current = session.scalar(select(func.count()).select_from(OAManifestItem)) or 0
-            job.progress_total = 0
-            self._event(session, job, "manifest_started", "running", {})
-            session.commit()
-        command = [sys.executable, "-m", "oa_knowledge.cli", "manifest", "run"]
-        if self.config_path is not None:
-            command.extend(("--config", str(self.config_path)))
-
-        def heartbeat() -> None:
-            with Session(self.engine) as session:
-                job = session.get(OperationJob, job_id)
-                if job is None:
-                    return
-                job.progress_current = session.scalar(select(func.count()).select_from(OAManifestItem)) or 0
-                job.progress_total = 0
-                job.heartbeat_at = datetime.now(timezone.utc)
-                job.lease_expires_at = job.heartbeat_at + LEASE_TTL
-                session.commit()
-
-        returncode, stdout, _stderr = _run_piped(command, Path.cwd(), heartbeat, poll_interval=5.0)
-        payload = {}
-        for line in reversed(stdout.splitlines()):
-            try:
-                payload = json.loads(line); break
-            except json.JSONDecodeError:
-                continue
-        with Session(self.engine) as session:
-            job = session.get(OperationJob, job_id)
-            if job is None: return
-            job.progress_current = session.scalar(select(func.count()).select_from(OAManifestItem)) or 0
-            job.progress_total = payload.get("oa_total_count")
-            job.last_error_code = None if returncode == 0 else (payload.get("manifest_status") or f"exit_{returncode}")
-            job.status = "completed" if returncode == 0 else "failed"
-            job.finished_at = datetime.now(timezone.utc); job.lease_owner = None; job.lease_expires_at = None
-            self._event(session, job, "manifest_finished", job.status, {
-                "manifest_status": payload.get("manifest_status"), "progress_current": job.progress_current,
-            })
-            session.commit()
-
-    def _execute_full_manifest_retry(self, job_id: int) -> None:
-        with Session(self.engine) as session:
-            initial_job = session.get(OperationJob, job_id)
-            initial_params = json.loads(initial_job.parameters_json or "{}") if initial_job else {}
-        if initial_params.get("source_status") == "audit_all":
-            refresh_command = [sys.executable, "-m", "oa_knowledge.cli", "manifest", "refresh-head"]
-            if self.config_path is not None:
-                refresh_command.extend(("--config", str(self.config_path)))
-            refreshed = subprocess.run(refresh_command, cwd=Path.cwd(), capture_output=True, text=True)
-            if refreshed.returncode != 0:
-                with Session(self.engine) as session:
-                    job = session.get(OperationJob, job_id)
-                    if job is not None:
-                        self._set_failed(session, job, f"manifest_head_refresh_exit_{refreshed.returncode}")
-                        session.commit()
-                return
-            with Session(self.engine) as session:
-                job = session.get(OperationJob, job_id)
-                if job is None:
-                    return
-                refreshed_keys = list(session.scalars(select(OAManifestItem.oa_item_key).order_by(OAManifestItem.id)))
-                params = json.loads(job.parameters_json or "{}")
-                params["oa_item_keys"] = refreshed_keys
-                job.parameters_json = json.dumps(params, ensure_ascii=False)
-                job.progress_current = 0
-                job.progress_total = len(refreshed_keys)
-                session.commit()
-        with Session(self.engine) as session:
-            job = session.get(OperationJob, job_id)
-            if job is None or job.status not in {"queued", "running"}:
-                return
-            params = json.loads(job.parameters_json or "{}")
-            keys = list(params.get("oa_item_keys") or [])
-            total_targets = len(keys)
-            source_status = params.get("source_status", "download_failed")
-            job.status = "running"
-            # The first start is an immutable attempt boundary. A numeric
-            # progress value cannot safely identify a position in the key list.
-            job.started_at = job.started_at or datetime.now(timezone.utc)
-            job.progress_current = 0
-            job.progress_total = total_targets
-            job.heartbeat_at = datetime.now(timezone.utc)
-            job.lease_expires_at = job.heartbeat_at + LEASE_TTL
-            self._event(session, job, "manifest_retry_started", "running", {"target_count": len(keys)})
-            session.commit()
-        if not keys:
-            self._finish(job_id, "completed")
-            return
-        last_error: str | None = None
-        stderr = ""
-        browser_restarts = 0
-        while True:
-            snapshot = self._manifest_retry_snapshot(job_id)
-            with Session(self.engine) as session:
-                job = session.get(OperationJob, job_id)
-                if job is None:
-                    return
-                job.progress_current = snapshot.progress_current
-                job.progress_total = snapshot.total
-                job.heartbeat_at = datetime.now(timezone.utc)
-                job.lease_expires_at = job.heartbeat_at + LEASE_TTL
-                session.commit()
-            if not snapshot.pending_keys:
-                break
-            chunk = snapshot.pending_keys[:100]
-            command = [sys.executable, "-m", "oa_knowledge.cli", "manifest", "download", "--max-items", str(len(chunk))]
-            # Target selection is always explicit.  In particular, audit_all
-            # must audit the immutable retry target list, not every manifest row.
-            command.extend(("--item-ids", ",".join(chunk)))
-            if source_status == "download_failed":
-                command.append("--failed-only")
-            elif source_status == "no_attachment":
-                command.append("--recheck-no-attachment")
-            elif source_status == "audit_all":
-                command.append("--audit-all")
-            if self.config_path is not None:
-                command.extend(("--config", str(self.config_path)))
-
-            def heartbeat() -> None:
-                snapshot = self._manifest_retry_snapshot(job_id)
-                with Session(self.engine) as session:
-                    job = session.get(OperationJob, job_id)
-                    if job is None:
-                        return
-                    job.progress_current = snapshot.progress_current
-                    job.progress_total = snapshot.total
-                    job.heartbeat_at = datetime.now(timezone.utc)
-                    job.lease_expires_at = job.heartbeat_at + LEASE_TTL
-                    active = session.scalar(select(OAManifestItem).where(
-                        OAManifestItem.oa_item_key.in_(chunk),
-                        OAManifestItem.processing_status == "processing",
-                    ).order_by(OAManifestItem.last_retry_at.desc(), OAManifestItem.id.desc()).limit(1))
-                    if active:
-                        self._event(session, job, "manifest_retry_item_started", "running", {"oa_item_key": active.oa_item_key, "manifest_id": active.id, "item_id": active.workitem_id_text or active.oa_item_key, "title": active.title, "stage": "正在进入 OA 详情页并识别附件"})
-                    session.commit()
-
-            returncode, _stdout, stderr = _run_piped(command, Path.cwd(), heartbeat, poll_interval=2.0)
-            if returncode == 5 and browser_restarts < 3:
-                # The CLI restored the interrupted target to its pre-attempt
-                # state. A new child process gives the next try a fresh browser.
-                browser_restarts += 1
-                continue
-            if returncode != 0:
-                last_error = f"retry_exit_{returncode}"
-                break
-            updated_snapshot = self._manifest_retry_snapshot(job_id)
-            if updated_snapshot.pending_keys == snapshot.pending_keys:
-                last_error = "retry_made_no_durable_progress"
-                break
-
-        final_snapshot = self._manifest_retry_snapshot(job_id)
-        with Session(self.engine) as session:
-            job = session.get(OperationJob, job_id)
-            if job is None:
-                return
-            job.progress_current = final_snapshot.progress_current
-            job.progress_total = final_snapshot.total
-            job.status = "completed" if final_snapshot.complete and last_error is None else "failed"
-            job.last_error_code = last_error or (None if final_snapshot.failed == 0 else "manifest_retry_item_failures")
-            job.finished_at = datetime.now(timezone.utc)
-            job.lease_owner = None
-            job.lease_expires_at = None
-            self._event(session, job, "manifest_retry_finished", job.status, {
-                "processed": final_snapshot.progress_current,
-                "failed": final_snapshot.failed,
-                "remaining": len(final_snapshot.pending_keys),
-                "stderr_tail": (stderr or "")[-2000:] if last_error is not None else "",
-            })
-            session.commit()
 
     def run_forever(self, poll_seconds: float = 2.0) -> None:
         self.recover_expired()
@@ -1923,7 +706,18 @@ class OperationWorker:
                 time.sleep(poll_seconds)
 
     def _write_runtime_status(self, status: str = "idle", activity: str | None = None) -> None:
+        now = time.monotonic()
+        if self._last_heartbeat:
+            previous, prior_status, prior_activity = self._last_heartbeat
+            if (status, activity) == (prior_status, prior_activity) and now - previous < 15:
+                return
+        if self._runtime_version is None:
+            self._runtime_version = {
+                "loaded_code_sha256": package_fingerprint(),
+                "schema_revision": schema_revision(self.engine),
+            }
         payload = json.dumps({
+            **self._runtime_version,
             "owner": self.owner,
             "pid": os.getpid(),
             "status": status,
@@ -1933,6 +727,7 @@ class OperationWorker:
         try:
             destination = atomic_write_bytes(payload, self.settings.state_root, "runtime/operation-worker.json")
             os.chmod(destination, 0o600)
+            self._last_heartbeat = (now, status, activity)
         except PermissionError:
             # Windows readers/antivirus can momentarily deny atomic replacement.
             # This advisory heartbeat must not stop the durable download worker.
@@ -1965,11 +760,13 @@ class OperationWorker:
                 conditions.append(OperationJob.job_type.notin_((
                     "online_audit", "verified_archive_migration", "data_governance",
                 )))
-            job = session.scalar(select(OperationJob).where(
-                *conditions,
-            ).order_by(priority, OperationJob.id.desc()).limit(1))
+            candidate = select(OperationJob).where(*conditions).order_by(priority, OperationJob.id.desc()).limit(1)
+            if session.scalar(candidate.with_only_columns(OperationJob.id)) is None or not acquire_claim_writer(session):
+                return None
+            job = session.scalar(candidate)
             if job is None:
                 return None
+            now = datetime.now(timezone.utc)
             job.lease_owner = self.owner
             job.lease_expires_at = now + LEASE_TTL
             job.heartbeat_at = now

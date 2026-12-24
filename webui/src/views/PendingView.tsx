@@ -1,9 +1,10 @@
+import { keyedValues } from "../lib/keys"
+import { DetailDrawer } from "../components/DetailDrawer"
 import { ManagementFilters } from "../components/ManagementFilters"
 import { api, postApi } from "../lib/api"
 import { useCallback, useEffect, useRef, useState } from "react"
 import { Search, X } from "lucide-react"
-import { time } from "../App"
-import type { PendingDetail } from "../App"
+import { time, type PendingDetail } from "../components/shared"
 
 export type PendingRow = {
   id: number; title: string | null; sender: string | null; current_node: string | null
@@ -36,14 +37,11 @@ function Status({ value }: { value: string }) {
 }
 function reasonText(reason: unknown) { return reason instanceof Error ? reason.message : "操作失败，请重试" }
 
-function PendingDrawer({ id, close, refresh }: { id: number; close: () => void; refresh: () => Promise<void> }) {
+function PendingDrawer({ id, close, refresh }: { id: number | string; close: () => void; refresh: () => Promise<void> }) {
   const [detail, setDetail] = useState<(PendingDetail & { can_retry_summary?: boolean; delivery_id?: number }) | null>(null)
   const [error, setError] = useState("")
   const [message, setMessage] = useState("")
   const [busy, setBusy] = useState(false)
-  const dialogRef = useRef<HTMLElement>(null)
-  const closeRef = useRef(close)
-  closeRef.current = close
   const request = useRef(0)
   const mounted = useRef(true)
   const loadDetail = useCallback(async () => {
@@ -61,27 +59,6 @@ function PendingDrawer({ id, close, refresh }: { id: number; close: () => void; 
     const timer = window.setInterval(() => { if (!document.hidden) void loadDetail() }, 5000)
     return () => { mounted.current = false; request.current++; window.clearInterval(timer) }
   }, [loadDetail])
-  useEffect(() => {
-    const previous = document.activeElement as HTMLElement | null
-    const previousOverflow = document.body.style.overflow
-    document.body.style.overflow = "hidden"
-    dialogRef.current?.focus()
-    function onKey(event: KeyboardEvent) {
-      if (event.key === "Escape") { event.preventDefault(); closeRef.current(); return }
-      if (event.key !== "Tab") return
-      const controls = Array.from(dialogRef.current?.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary, [tabindex="0"]') || []).filter(control => control.getClientRects().length > 0)
-      const first = controls[0], last = controls[controls.length - 1]
-      if (!first) { event.preventDefault(); return }
-      if (event.shiftKey && (document.activeElement === first || document.activeElement === dialogRef.current)) {
-        event.preventDefault(); last.focus()
-      } else if (!event.shiftKey && (document.activeElement === last || document.activeElement === dialogRef.current)) {
-        event.preventDefault(); first.focus()
-      }
-    }
-    document.addEventListener("keydown", onKey)
-    return () => { document.removeEventListener("keydown", onKey); document.body.style.overflow = previousOverflow; previous?.focus() }
-  }, [])
-
   async function act(action: "retry-summary" | "retry-delivery" | "cleanup") {
     if (busy) return
     setBusy(true); setMessage(""); setError("")
@@ -110,38 +87,35 @@ function PendingDrawer({ id, close, refresh }: { id: number; close: () => void; 
   }
   const cleaned = detail?.cleanup_status === "cleaned" || detail?.occurrence_status === "cleaned"
   const reconcile = detail?.requires_delivery_reconciliation || ["unknown", "unknown_outcome"].includes(detail?.feishu_status || "")
-  return <div className="drawer-layer">
-    <button className="drawer-scrim" aria-label="关闭待办详情" onClick={close}/>
-    <aside className="drawer" role="dialog" aria-modal="true" aria-labelledby="pending-detail-title" tabIndex={-1} ref={dialogRef}>
-      <header><div><small>待办处理详情 · #{id}</small><h2 id="pending-detail-title">{cleaned ? "已清理待办" : detail?.title || "待办详情"}</h2></div><button className="icon-button" aria-label="关闭" onClick={close}><X size={19}/></button></header>
+  return <DetailDrawer title="待办处理详情" close={close}>
+      <header><div><small>待办处理详情 · #{id}</small><h2 id="pending-detail-title">{cleaned ? "已清理待办" : detail?.title || "待办详情"}</h2></div><button type="button" className="icon-button" aria-label="关闭" onClick={close}><X size={19}/></button></header>
       <div className="drawer-body">
-        {error && <div className="error-banner" role="alert">{error}<button onClick={() => void loadDetail()}>重新读取</button></div>}
-        {message && <div className="settings-message" role="status">{message}</div>}
+        {error && <div className="error-banner" role="alert">{error}<button type="button" onClick={() => void loadDetail()}>重新读取</button></div>}
+        {message && <output className="settings-message">{message}</output>}
         {!detail && <p className="empty">{error ? "暂时无法读取详情" : "正在读取详情…"}</p>}
         {detail && <>
           {cleaned ? <p className="notice">本地待办内容已清理，仅保留处理状态。清理时间：{time(detail.cleaned_at)}</p> : <div className="detail-grid"><div className="info"><span>发起人</span><strong>{detail.sender || "-"}</strong></div><div className="info"><span>当前节点</span><strong>{detail.current_node || "-"}</strong></div></div>}
           <h3>处理进度</h3>
           <div className="evidence-list">{STAGES.map(([key, label]) => <div key={key}><span>{label}</span><Status value={detail.stages?.[key] || "pending"}/></div>)}</div>
           <div className="detail-grid"><div className="info"><span>飞书投递</span><Status value={detail.feishu_status}/></div><div className="info"><span>本地清理</span><Status value={detail.cleanup_status}/></div></div>
-          {reconcile && <p className="notice" role="status">飞书投递结果不确定，请先核对飞书是否已收到通知。为避免重复发送，当前不能直接重试投递或清理。</p>}
-          {reconcile && !cleaned && detail.delivery_id && <div className="workflow-actions"><button disabled={busy || !!error} onClick={() => void reconcileDelivery("sent")}>核对后登记已收到</button><button disabled={busy || !!error} onClick={() => void reconcileDelivery("failed")}>核对后登记未收到</button></div>}
-          {!cleaned && <><h3>智能摘要</h3>{detail.ollama_summary ? <div className="markdown-preview"><p>{detail.ollama_summary.summary}</p>{detail.ollama_summary.key_points?.length > 0 && <ul>{detail.ollama_summary.key_points.map((point, index) => <li key={index}>{point}</li>)}</ul>}{detail.ollama_summary.required_action && <p>建议处理：{detail.ollama_summary.required_action}</p>}</div> : <p className="settings-help">暂无保留的摘要正文，处理状态以上方进度为准。</p>}</>}
+          {reconcile && <p className="notice"><output>飞书投递结果不确定，请先核对飞书是否已收到通知。为避免重复发送，当前不能直接重试投递或清理。</output></p>}
+          {reconcile && !cleaned && detail.delivery_id && <div className="workflow-actions"><button type="button" disabled={busy || !!error} onClick={() => void reconcileDelivery("sent")}>核对后登记已收到</button><button type="button" disabled={busy || !!error} onClick={() => void reconcileDelivery("failed")}>核对后登记未收到</button></div>}
+          {!cleaned && <><h3>智能摘要</h3>{detail.ollama_summary ? <div className="markdown-preview"><p>{detail.ollama_summary.summary}</p>{detail.ollama_summary.key_points?.length > 0 && <ul>{keyedValues(detail.ollama_summary.key_points).map(({ value, key }) => <li key={key}>{value}</li>)}</ul>}{detail.ollama_summary.required_action && <p>建议处理：{detail.ollama_summary.required_action}</p>}</div> : <p className="settings-help">暂无保留的摘要正文，处理状态以上方进度为准。</p>}</>}
           {!cleaned && <div className="toolbar-actions">
-            {detail.can_retry_summary && <button disabled={busy || !!error} onClick={() => void act("retry-summary")}>重试摘要</button>}
-            {detail.can_retry_delivery && detail.feishu_status === "failed" && !reconcile && <button disabled={busy || !!error} onClick={() => void act("retry-delivery")}>重试飞书投递</button>}
-            {detail.can_cleanup && !reconcile && <button disabled={busy || !!error} onClick={() => void act("cleanup")}>清理本地待办数据</button>}
+            {detail.can_retry_summary && <button type="button" disabled={busy || !!error} onClick={() => void act("retry-summary")}>重试摘要</button>}
+            {detail.can_retry_delivery && detail.feishu_status === "failed" && !reconcile && <button type="button" disabled={busy || !!error} onClick={() => void act("retry-delivery")}>重试飞书投递</button>}
+            {detail.can_cleanup && !reconcile && <button type="button" disabled={busy || !!error} onClick={() => void act("cleanup")}>清理本地待办数据</button>}
           </div>}
         </>}
       </div>
-    </aside>
-  </div>
+  </DetailDrawer>
 }
 
 export function PendingView({ rows, total, page, pageSize = 50, setPage, query, setQuery, filter, setFilter, selectedId, onSelect, refresh, resultsPending = false }: {
   resultsPending?: boolean
   rows: PendingRow[]; total: number; page: number; pageSize?: number; setPage: (page: number) => void
   query: string; setQuery: (query: string) => void; filter: string; setFilter: (filter: string) => void
-  selectedId: number | null; onSelect: (id: number | null) => void; refresh: () => Promise<void>
+  selectedId: number | string | null; onSelect: (id: number | null) => void; refresh: () => Promise<void>
 }) {
   const pages = Math.max(1, Math.ceil(total / pageSize))
   return <section>
@@ -153,7 +127,7 @@ export function PendingView({ rows, total, page, pageSize = 50, setPage, query, 
       {rows.map(row => { const cleaned = row.cleanup_status === "cleaned" || row.occurrence_status === "cleaned"; return <tr key={row.id} tabIndex={0} onClick={() => onSelect(row.id)} onKeyDown={event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); onSelect(row.id) } }} aria-label={`查看${cleaned ? "已清理待办" : row.title || "待办"}详情`}><td className="title-cell"><strong>{cleaned ? "已清理待办" : row.title || "无标题待办"}</strong><small>{cleaned ? `记录 #${row.id}` : row.sender || "-"}</small></td><td>{cleaned ? "-" : row.current_node || "-"}</td><td><Status value={row.summary_status}/></td><td><Status value={row.feishu_status}/></td><td><Status value={row.cleanup_status}/></td><td>{time(row.last_seen_at || row.received_at)}</td></tr> })}
       {!rows.length && <tr><td colSpan={6} className="empty">没有符合条件的待办</td></tr>}
     </tbody></table></div>
-    <div className="pagination"><span>第 {page} / {pages} 页</span><button disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</button><button disabled={page >= pages} onClick={() => setPage(page + 1)}>下一页</button></div>
+    <div className="pagination"><span>第 {page} / {pages} 页</span><button type="button" disabled={page <= 1} onClick={() => setPage(page - 1)}>上一页</button><button type="button" disabled={page >= pages} onClick={() => setPage(page + 1)}>下一页</button></div>
     </>}
     {selectedId !== null && <PendingDrawer key={selectedId} id={selectedId} close={() => onSelect(null)} refresh={refresh}/>}
   </section>

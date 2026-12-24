@@ -135,7 +135,7 @@ def test_full_manifest_job_runs_list_and_download_pipeline(config_file: Path, mo
         heartbeat()
         return 0, json.dumps({"oa_total_count": 3, "manifest_status": "manifest_complete"}), ""
 
-    monkeypatch.setattr("oa_knowledge.web.worker._run_piped", complete_pipeline)
+    monkeypatch.setattr("oa_knowledge.web.done_manifest_jobs._run_piped", complete_pipeline)
     worker = OperationWorker(settings, config_path=config_file)
     try:
         worker._execute_full_manifest(job_id)
@@ -1875,7 +1875,7 @@ def test_pipeline_done_capture_and_archive_archives_and_enqueues(config_file: Pa
         ),
     )
     monkeypatch.setattr("oa_knowledge.collector.detail.CollaborationDetailAdapter", _FakeAdapter)
-    monkeypatch.setattr("oa_knowledge.cli.verified_attachment_resolver", lambda *a, **k: object())
+    monkeypatch.setattr("oa_knowledge.collector.capture_support.verified_attachment_resolver", lambda *a, **k: object())
     monkeypatch.setattr("oa_knowledge.collector.browser.BrowserSession", lambda *a, **k: _FakeBrowserCtx())
     monkeypatch.setattr("oa_knowledge.resources.ResourceCoordinator",
                         lambda *a, **k: SimpleNamespace(acquire=lambda *a, **k: 1, release=lambda *a, **k: None))

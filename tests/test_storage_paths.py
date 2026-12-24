@@ -66,7 +66,12 @@ def test_resolve_data_path_rejects_symlink_escape(tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     (data_root / "raw/pending").mkdir(parents=True)
     outside.mkdir()
-    (data_root / "raw/pending/link").symlink_to(outside, target_is_directory=True)
+    try:
+        (data_root / "raw/pending/link").symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, 'winerror', None) == 1314:
+            pytest.skip('Windows user lacks symlink creation privilege')
+        raise
 
     with pytest.raises(ValueError, match="escapes data_root"):
         resolve_data_path(

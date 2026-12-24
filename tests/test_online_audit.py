@@ -507,3 +507,61 @@ def test_restart_supersedes_old_run_and_starts_from_zero(config_file: Path) -> N
     assert new["run_id"] != old_id
     assert new["status"] == "queued"
     assert audit_view(settings, new["run_id"])["run"]["completed_items"] == 0
+
+def test_audit_reads_current_delivery_queue_on_read_only_connection(config_file):
+    settings, engine = setup(config_file)
+    try:
+        with Session(engine) as session, session.begin():
+            session.add(PipelineTask(queue_name="markdown_delivery", logical_item_key="done:1",
+                                     priority=50, stage="classify", status="local_queued",
+                                     idempotency_key="synthetic-audit-view"))
+        with engine.connect() as connection:
+            connection.exec_driver_sql("PRAGMA query_only=ON")
+            try:
+                report = audit_view(settings, engine=connection)
+                assert report["markdown_queue"]["source"] == "pipeline"
+                assert report["markdown_queue"]["queued"] == 1
+                assert report["markdown_queue"]["scope_done_items"] == 1
+                assert audit_view(settings, engine=connection, include_related=False)["markdown_queue"] is None
+            finally:
+                connection.exec_driver_sql("PRAGMA query_only=OFF")
+    finally:
+        engine.dispose()
+
+
+def test_current_categories_preserve_historical_evidence_and_depth(config_file):
+    from oa_knowledge.db.models import ArchivedFile, OAItem
+
+    settings, engine = setup(config_file)
+    try:
+        run_id = start_audit(settings)["run_id"]
+        with Session(engine) as db:
+            first, second = db.query(OnlineAuditItem).order_by(OnlineAuditItem.oa_item_key).all()
+            first.status = second.status = "missing_download"
+            first.recognized_attachments = second.recognized_attachments = 1
+            manifests = db.query(OAManifestItem).order_by(OAManifestItem.oa_item_key).all()
+            manifests[0].processing_status = "downloaded"
+            manifests[1].processing_status = "skipped"
+            item = OAItem(oa_item_key=first.oa_item_key, title="Synthetic", source_channel="done")
+            db.add(item)
+            db.flush()
+            db.add(ArchivedFile(oa_item_id=item.id, file_role="direct_attachment", original_name="test.pdf",
+                                attachment_key="synthetic", source_container_key="root", download_status="verified",
+                                sha256="f" * 64))
+            db.commit()
+
+        current = audit_view(settings, run_id, item_filter="missing_download")
+        assert current["status_counts"] == {"missing_download": 2}
+        assert current["run"]["missing_download_items"] == 2
+        assert current["current_counts"] == {"excluded": 1, "local_aligned": 1}
+        assert current["item_pagination"]["total"] == 0 and not current["items"]
+        supplemented = audit_view(settings, run_id, item_filter="local_aligned")["items"][0]
+        assert supplemented["status"] == "missing_download"
+        assert supplemented["current_verified_files"] == 1 and supplemented["downloaded_attachments"] == 0
+        with Session(engine) as db:
+            db.query(OnlineAuditItem).filter_by(oa_item_key="done:2").one().depth_limit_reached = True
+            db.commit()
+        review = audit_view(settings, run_id, item_filter="review")
+        assert review["item_pagination"]["total"] == 1 and review["items"][0]["oa_item_key"] == "done:2"
+    finally:
+        engine.dispose()

@@ -292,7 +292,7 @@ def _add_item(
         session.add_all([manifest, item])
         session.flush()
         for ordinal, (filename, payload, status) in enumerate(payloads, 1):
-            relpath = f"originals/{key}/{filename}"
+            relpath = f"originals/{key.replace(':', '-')}/{filename}"
             source = settings.data_root / relpath
             source.parent.mkdir(parents=True, exist_ok=True)
             source.write_bytes(payload)

@@ -65,6 +65,7 @@ fi
 
 PROJECT_ROOT="$(cd "$PROJECT_ROOT" && pwd)"
 CONFIG="$(realpath "$CONFIG")"
+cd "$PROJECT_ROOT"
 
 # uv binary (resolved, with fallback to the common user install location).
 if command -v uv >/dev/null 2>&1; then
@@ -92,14 +93,16 @@ fi
 
 # 2. Install dependencies.
 step "2/8 安装依赖"
-"$UV_BIN" sync
+"$UV_BIN" sync --extra dev
 
 # 3. Upgrade database.
 step "3/8 数据库升级"
-"$UV_BIN" run python - <<PY || { echo "数据库升级失败" >&2; exit 1; }
+"$UV_BIN" run python - "$CONFIG" <<'PY' || { echo "数据库升级失败" >&2; exit 1; }
+import sys
+from pathlib import Path
 from oa_knowledge.config import load_settings
 from oa_knowledge.db.migrate import upgrade_database
-upgrade_database(load_settings("$CONFIG").database_path)
+upgrade_database(load_settings(Path(sys.argv[1])).database_path)
 PY
 
 # 4. Build the WebUI (vite writes directly into src/oa_knowledge/web/static).
@@ -135,27 +138,24 @@ else
     "$UV_BIN" run oa schedule bootstrap --config "$CONFIG"
   fi
 
-  step "6/8 安装/更新 systemd 服务"
+  step "6–7/8 安装并启动统一守护服务"
   "$PROJECT_ROOT/scripts/install-systemd-user.sh" \
     --project-root "$PROJECT_ROOT" --config "$CONFIG" --timezone "$TIMEZONE"
 
-  step "7/8 重启 Web 与 Worker"
-  systemctl --user restart oaradar-web.service oaradar-worker.service oaradar-markdown-worker.service
 fi
 
 # 8. Status + access address.
 step "8/8 服务状态"
-WEB_HOST="$( "$UV_BIN" run python - <<PY
+WEB_HOST="$( "$UV_BIN" run python - "$CONFIG" <<'PY'
+import sys
+from pathlib import Path
 from oa_knowledge.config import load_settings
-s = load_settings("$CONFIG")
+s = load_settings(Path(sys.argv[1]))
 print(f"{s.web.host}:{s.web.port}")
 PY
 )"
 if [[ "$SYSTEMD_AVAILABLE" -eq 1 && "$SKIP_SYSTEMD" -eq 0 ]]; then
-  for unit in oaradar-web.service oaradar-worker.service oaradar-markdown-worker.service oaradar-hourly.timer oaradar-nightly.timer; do
-    state="$(systemctl --user is-active "$unit" 2>/dev/null || echo inactive)"
-    echo "  $unit : $state"
-  done
+  systemctl --user is-active oaradar-supervisor.service
 else
   echo "  （systemd 未启用；使用 'uv run oa web --config $CONFIG' 手工启动 Web）"
 fi

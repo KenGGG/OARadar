@@ -406,7 +406,7 @@ def test_equivalent_text_ids_paths_hashes_and_timestamps_normalize_identically()
                     if attachment.parent_attachment_key is not None
                     else None
                 ),
-                local_relpath=str(attachment.local_relpath).replace("/synthetic/", "/synthetic/./"),
+                local_relpath=Path(attachment.local_relpath).as_posix().replace("/synthetic/", "/synthetic/./"),
                 sha256=attachment.sha256.upper() if attachment.sha256 else None,
             )
             for attachment in inputs.attachments

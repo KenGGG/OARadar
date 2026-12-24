@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('web', 'worker', 'markdown-worker', 'doctor', 'status')]
+    [ValidateSet('supervisor', 'web', 'worker', 'markdown-worker', 'doctor', 'status')]
     [string]$Command = 'web'
 )
 

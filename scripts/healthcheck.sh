@@ -36,25 +36,14 @@ emit() {  # level name detail
 }
 
 # --- systemd units ---------------------------------------------------------
-for unit in oaradar-worker.service oaradar-markdown-worker.service; do
-  if "${SYSTEMD[@]}" is-active --quiet "$unit" 2>/dev/null; then
-    emit OK "$unit" "active"
-  else
-    emit FAIL "$unit" "not active"
-  fi
-done
-
-timer_next="$("${SYSTEMD[@]}" list-timers 'oaradar-*' --no-legend 2>/dev/null | head -1)"
-if [[ -n "$timer_next" ]]; then
-  emit OK "timers" "next: $timer_next"
+if "${SYSTEMD[@]}" is-active --quiet oaradar-supervisor.service 2>/dev/null; then
+  emit OK "oaradar-supervisor" "active"
 else
-  emit FAIL "timers" "no oaradar timer scheduled"
+  emit FAIL "oaradar-supervisor" "not active"
 fi
 
 # --- scheduled run records ------------------------------------------------
 runs_json="$(uv run oa schedule status --limit 5 --config "$CONFIG" 2>/dev/null || true)"
-hourly_ok=""
-nightly_ok=""
 if [[ -n "$runs_json" ]]; then
   hourly_status="$(printf '%s' "$runs_json" | python3 -c 'import sys,json
 try:
@@ -86,21 +75,19 @@ else
 fi
 
 # --- OA login inferred from last hourly run recency -----------------------
-if command -v python3 >/dev/null 2>&1 && [[ -n "$runs_json" ]]; then
+if [[ -n "$runs_json" ]]; then
   age_hours="$(printf '%s' "$runs_json" | uv run python -c 'import sys,json
-from oa_knowledge.ops.health import utc_age_hours
+from oa_knowledge.ops.health import last_completed_hourly_age
 try:
     rows=json.load(sys.stdin)
 except Exception:
     rows=[]
-for r in rows:
-    if r.get("stage")=="scheduled_hourly" and r.get("finished_at"):
-        try:
-            print(round(utc_age_hours(r["finished_at"]),1)); break
-        except Exception:
-            pass' 2>/dev/null || true)"
+age = last_completed_hourly_age(rows)
+if age is not None:
+    print(age)' 2>/dev/null || true)"
   if [[ -n "$age_hours" ]]; then
-    if awk "BEGIN{exit !($age_hours < 12)}"; then emit OK "oa-login" "last hourly ${age_hours}h ago"; else emit WARN "oa-login" "last hourly ${age_hours}h ago — session may have expired"; fi
+    display_age="$(awk -v age="$age_hours" 'BEGIN {printf "%.1f", age}')"
+    if awk -v age="$age_hours" 'BEGIN{exit !(age < 12)}'; then emit OK "oa-login" "last completed hourly ${display_age}h ago"; else emit WARN "oa-login" "last completed hourly ${display_age}h ago — session may have expired"; fi
   else
     emit WARN "oa-login" "no recent hourly run to infer login state"
   fi
@@ -109,17 +96,29 @@ else
 fi
 
 # --- Markdown queue backlog -------------------------------------------------
-handoff="$(uv run oa knowledge audit-handoff --config "$CONFIG" 2>/dev/null || true)"
-if [[ -n "$handoff" ]]; then
-  pending="$(printf '%s' "$handoff" | python3 -c 'import sys,json
-try: print(json.load(sys.stdin).get("pending",0))
-except Exception: print(0)' 2>/dev/null || echo 0)"
-  failed="$(printf '%s' "$handoff" | python3 -c 'import sys,json
-try: print(json.load(sys.stdin).get("failed",0))
-except Exception: print(0)' 2>/dev/null || echo 0)"
-  if awk "BEGIN{exit !($pending < 200)}"; then emit OK "markdown-queue" "pending=$pending failed=$failed"; else emit WARN "markdown-queue" "pending=$pending failed=$failed (backlog)"; fi
+if counts="$(uv run python - "$CONFIG" <<'PY'
+import sqlite3
+import sys
+from pathlib import Path
+from oa_knowledge.config import load_settings
+
+path = load_settings(Path(sys.argv[1])).database_path.resolve()
+with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+    counts = dict(db.execute(
+        "SELECT status, COUNT(*) FROM pipeline_tasks WHERE queue_name=? GROUP BY status",
+        ("markdown_delivery",),
+    ))
+print(sum(counts.get(status, 0) for status in ("queued", "local_queued")), counts.get("failed", 0))
+PY
+)"; then
+  read -r pending failed <<<"$counts"
+  if (( pending >= 200 || failed > 0 )); then
+    emit WARN "markdown-queue" "pending=$pending failed=$failed"
+  else
+    emit OK "markdown-queue" "pending=$pending failed=$failed"
+  fi
 else
-  emit WARN "markdown-queue" "could not read handoff audit"
+  emit WARN "markdown-queue" "could not read local delivery queue"
 fi
 
 # --- Feishu configuration ---------------------------------------------------
@@ -134,26 +133,22 @@ case "$feishu_state" in
 esac
 
 # --- disk space -------------------------------------------------------------
-data_root="$(python3 - "$CONFIG" <<'PY'
-import sys, yaml
-try:
-    cfg = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
-    print(cfg.get("app", {}).get("data_root", "."))
-except Exception:
-    print(".")
+data_root="$(uv run python - "$CONFIG" <<'PY'
+import sys
+from pathlib import Path
+from oa_knowledge.config import load_settings
+print(load_settings(Path(sys.argv[1])).data_root)
 PY
 )"
 free_gb="$(df -P "$data_root" 2>/dev/null | awk 'NR==2{print int($4/1024/1024)}' || echo 0)"
 if awk "BEGIN{exit !(${free_gb:-0} > 1)}"; then emit OK "disk" "${free_gb}G free on $data_root"; else emit FAIL "disk" "${free_gb}G free on $data_root"; fi
 
 # --- Web 极简状态接口（结构与隐私检查，不硬编码生产计数） ----------------
-port="$(python3 - "$CONFIG" <<'PY'
-import sys, yaml
-try:
-    cfg = yaml.safe_load(open(sys.argv[1], encoding="utf-8")) or {}
-    print(cfg.get("web", {}).get("port", 2567))
-except Exception:
-    print(2567)
+port="$(uv run python - "$CONFIG" <<'PY'
+import sys
+from pathlib import Path
+from oa_knowledge.config import load_settings
+print(load_settings(Path(sys.argv[1])).web.port)
 PY
 )"
 if command -v curl >/dev/null 2>&1; then

@@ -2,39 +2,7 @@
 import re
 
 
-def _public_issuer_aliases():
-    aliases = {}
-    bio = '中共澄川国际生物岛（中以合作区）委员会'
-    trade = '星浦区贸促会（澄川开发区贸促会）'
-    groups = {
-        '澄川开发区工委办公室': ['澄川开发区工委办公室', '中共澄川开发区工作委员会办公室'],
-        '星浦区委办公室': ['星浦区委办公室', '中共澄川市星浦区委员会办公室'],
-        '星浦区委乡村振兴办': ['星浦区委乡村振兴办'],
-        '中共新合澄川知识城开发建设办公室党组': ['中共新合澄川知识城开发建设办公室党组'],
-        '中共澄川市星浦区委、中共澄川开发区工委人才工作领导小组办公室': [
-            '中共澄川市星浦区委、中共澄川开发区工委人才工作领导小组办公室',
-        ],
-        '澄川市星浦区、澄川开发区对口支援协作和帮扶合作工作领导小组办公室': [
-            '澄川市星浦区、澄川开发区对口支援协作和帮扶合作工作领导小组办公室',
-        ],
-        '星浦区委网信办': ['星浦区委网信办', '中共澄川市星浦区委网信办'],
-        bio: [bio, '中国共产党澄川国际生物岛（中以合作区）委员会', '澄川国际生物岛（中以合作区）党委'],
-        trade: [trade, '澄川开发区贸促会星浦区贸促会', '澄川开发区贸促会澄川市星浦区贸促会', '星浦区贸促会澄川开发区贸促会'],
-        '中共'+trade+'党组': ['中共'+trade+'党组', trade+'党组', '中共星浦区贸促会澄川开发区贸促会党组'],
-        '中共澄川市星浦区委国家安全委员会办公室': ['中共澄川市星浦区委国家安全委员会办公室'],
-        '澄川市星浦区国家安全人民防线建设工作小组办公室': ['澄川市星浦区国家安全人民防线建设工作小组办公室'],
-    }
-    for canonical, variants in groups.items():
-        for variant in variants:
-            aliases[variant] = canonical
-            aliases[variant.replace('（', '(').replace('）', ')')] = canonical
-    return aliases
-
-
-PUBLIC_ISSUER_ALIASES = _public_issuer_aliases()
-
-
-def split_dated_issuers(lines, organization, valid, date_pattern):
+def split_dated_issuers(lines, organization, valid, date_pattern, region, terms=None):
     """Join bounded closing fragments, never two complete institutions."""
     found = []
     consumed = set()
@@ -50,9 +18,10 @@ def split_dated_issuers(lines, organization, valid, date_pattern):
                 continue
             if any(organization.fullmatch(piece) and valid(piece) for piece in pieces[1:]):
                 continue
-            co_scope = ((re.fullmatch(r'(?:澄川市)?星浦区',pieces[0]) and pieces[1].startswith('澄川开发区'))
-                        or (pieces[0]=='澄川开发区' and re.match(r'(?:澄川市)?星浦区',pieces[1])))
-            if re.match(r'中共|中国|中澄川|澄川|澄南|星浦区|[省市区]委|国务院|国家',pieces[1]) and not co_scope:
+            joint_scope = re.match(region, "".join(pieces[:2]))
+            co_scope = joint_scope is not None and re.fullmatch(region, pieces[0]) and joint_scope.end() > len(pieces[0])
+            starts_new_scope = terms and pieces[1].startswith((terms.city, terms.province, "中" + terms.city))
+            if (starts_new_scope or re.match(r"中共|中国|[省市区]委|国务院|国家", pieces[1]) or re.match(region, pieces[1])) and not co_scope:
                 continue
             name = ''.join(pieces)
             following = lines[n+size:n+size+3]
@@ -122,12 +91,14 @@ def confirmed_study_compilation(title, bodies, body_pattern):
     return False
 
 
-def abbreviated_party_signatures(lines, date_pattern, *, include_imprints=True):
+def abbreviated_party_signatures(lines, date_pattern, *, include_imprints=True, terms=None):
     """Preserve literal abbreviated issuers only with a dated signature.
 
     No city or district is inferred from the OA account or the meeting subject.
     """
-    name_pattern = (r'(?:(?:市委|区委|(?:澄川)?开发区党工委[、，,](?:星浦)?区委)'
+    city = "(?:" + re.escape(terms.city) + ")?" if terms else ""
+    district = "(?:" + re.escape(terms.district) + ")?" if terms else ""
+    name_pattern = (r'(?:(?:市委|区委|' + city + '开发区党工委[、，,]' + district + '区委)'
                     r'[\u4e00-\u9fff]{1,50}?(?:工作专班|领导小组办公室)'
                     r'|(?:市|区)[\u4e00-\u9fff“”]{1,45}?(?:工作机制办公室|指挥部办公室|工作领导小组办公室))')
     found = []
@@ -150,7 +121,7 @@ def abbreviated_party_signatures(lines, date_pattern, *, include_imprints=True):
     return found
 
 
-def prefer_signed_office(hints, lines, region, date_pattern):
+def prefer_signed_office(hints, lines, region, date_pattern, terms=None):
     """Prefer a uniquely signed committee office over its parent's letterhead.
 
     This operates on one document only. It never creates an institution absent
@@ -171,8 +142,8 @@ def prefer_signed_office(hints, lines, region, date_pattern):
         if not match:
             return None
         scope = match[2]
-        if '澄川开发区' in scope and '星浦区' in scope:
-            scope = '澄川开发区星浦区'
+        if terms and terms.city + "开发区" in scope and terms.district + "区" in scope:
+            scope = terms.city + "开发区" + terms.district + "区"
         return (match[1] or '', scope), match[3]
     headings = {parts(line.split('关于', 1)[0]) for line in lines[:16] if '关于' in line}
     qualified = {name for name in closings if parts(name) in headings}

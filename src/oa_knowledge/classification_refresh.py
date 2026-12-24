@@ -4,25 +4,74 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from time import monotonic
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from oa_knowledge.archive.writer import atomic_write_bytes
 from oa_knowledge.archive_classification import CLASSIFIER_REVISION, library_result_priority
 from oa_knowledge.db.models import (
     ArchiveClassificationPlan, ArchiveClassificationResult, ArchivedFile,
-    ClassificationDecision, ContentObject, OAManifestItem, ParseArtifact, PipelineTask,
+    ClassificationDecision, ContentObject, OAItem, OAManifestItem, ParseArtifact, PipelineTask,
     TitleScreeningOverride, TitleReviewEvidence,
 )
 from oa_knowledge.source_library import classify_library_item
 from oa_knowledge.source_header_evidence import header_cache_signature
 
 
+# Increment when the acceptance policy changes independently of the classifier.
+REFRESH_POLICY_REVISION = 2
+
+
+class RefreshMonitor:
+    """Avoid full evidence scans while idle. Hourly sweeps cover external file changes."""
+
+    def __init__(self):
+        self.observed = None
+        self.deadline = 0.0
+
+    def due(self, settings):
+        paths = [settings.database_path, Path(str(settings.database_path) + "-wal"),
+                 settings.data_root / "source-policy", settings.data_root / "verified-header-evidence"]
+        if settings.classification_private_dir:
+            paths.extend(settings.classification_private_dir.glob("*.json"))
+        stamp = tuple((str(path), path.stat().st_mtime_ns) for path in paths if path.exists())
+        changed = stamp != self.observed
+        self.observed = stamp
+        return changed or monotonic() >= self.deadline
+
+    def finished(self, settings, stats):
+        delay = 60 if stats["evaluated"] >= 25 else 3600
+        path = settings.runtime_root / "classification-refresh.json"
+        state = json.loads(path.read_text(encoding="utf8")) if path.is_file() else {}
+        for failure in state.get("failures", {}).values():
+            if failure.get("retry_at"):
+                retry = datetime.fromisoformat(failure["retry_at"])
+                delay = min(delay, (retry - datetime.now(timezone.utc)).total_seconds())
+        self.deadline = monotonic() + max(0, delay)
+
+
+def _failure_state(previous, signature, error):
+    attempts = previous.get("attempts", 0) + 1 if previous.get("signature") == signature else 1
+    retry = datetime.now(timezone.utc) + timedelta(minutes=5 * 3 ** min(attempts - 1, 2))
+    return {"signature": signature, "error_code": type(error).__name__, "attempts": attempts,
+            "retry_at": retry.isoformat() if attempts < 3 else None, "needs_review": attempts >= 3}
+
+
 def improves(previous: dict, candidate: dict) -> bool:
     """Do not silently replace a resolved source with a conflicting source."""
     if candidate.get('archive_category_id') in {None, 'EXCLUDED', 'UNKNOWN'}:
+        return False
+    if (previous.get('virtual_archive_path') and candidate.get('virtual_archive_path')
+            and previous['virtual_archive_path'] != candidate['virtual_archive_path']
+            and candidate.get('classification_source') == 'body_issuer_label'
+            and candidate.get('body_issuer_evidence') == ['dated_signature']
+            and candidate.get('body_issuer_sources') == ['other_file']):
+        # A signed enclosure can identify its own issuer without identifying
+        # the issuer of the item that would move to a new directory.
         return False
     if not previous:
         return not candidate.get('needs_review', True)
@@ -44,9 +93,9 @@ def improves(previous: dict, candidate: dict) -> bool:
             and len(names) == 1 and previous.get('source_organizations') == names
             and previous.get('archive_organization') == candidate.get('archive_organization')
             and previous.get('archive_region') == candidate.get('archive_region')):
-        explicit_level = re.fullmatch(r'(?:中共)?(澄川市|澄南省)(委.+)', names[0])
+        explicit_level = re.fullmatch(r'(?:中共)?([一-龥]{2,10}[市省])(委.+)', names[0])
         if explicit_level:
-            level = '市' if explicit_level[1] == '澄川市' else '省'
+            level = explicit_level[1][-1]
             if (previous.get('archive_agency') == '区' + explicit_level[2]
                     and candidate.get('archive_agency') == level + explicit_level[2]):
                 # Correct the historical directory-label bug without changing
@@ -112,6 +161,9 @@ def refresh_classification(settings, engine, *, limit=25, target_keys=None):
     checked = state.get('checked', {})
     if not isinstance(checked, dict):
         checked = {}
+    failures = state.get("failures", {})
+    if not isinstance(failures, dict):
+        failures = {}
     counts = {key: 0 for key in ('evaluated', 'improved', 'unchanged', 'conflict', 'manual', 'failed')}
     changes = []
     with engine.connect() as connection, Session(bind=connection, expire_on_commit=False) as db:
@@ -128,46 +180,94 @@ def refresh_classification(settings, engine, *, limit=25, target_keys=None):
         # Batch the inexpensive evidence signature; do not read originals here.
         evidence = {}
         content_items = {}
-        available_headers={path.parent.name for path in (settings.data_root/'verified-header-evidence').glob('*/header.json')}
+        header_root = settings.data_root / 'verified-header-evidence'
+        available_headers = ({path.parent.name for path in header_root.glob('*/header.json')}
+                             if target_keys is None else None)
         header_signatures={}
-        for source in db.scalars(select(ArchivedFile).order_by(ArchivedFile.id)):
-            evidence.setdefault(source.oa_item_id, []).append((source.id, source.sha256, source.download_status, source.original_name, source.file_role))
-            if source.sha256 in available_headers and source.sha256 not in header_signatures:
+        sources = select(ArchivedFile).order_by(ArchivedFile.id)
+        if target_keys is not None:
+            sources = sources.join(OAItem).where(OAItem.oa_item_key.in_(target_keys))
+        for source in db.scalars(sources):
+            evidence.setdefault(source.oa_item_id, []).append((source.id, source.sha256, source.download_status,
+                source.original_name, source.file_role, source.content_object_id, source.local_relpath))
+            if source.sha256 and source.sha256 not in header_signatures and (
+                source.sha256 in available_headers if available_headers is not None
+                else (header_root / source.sha256 / "header.json").is_file()
+            ):
                 header_signatures[source.sha256]=header_cache_signature(settings,source.sha256)
             header_signature=header_signatures.get(source.sha256)
             if header_signature:
                 evidence[source.oa_item_id].append(('verified_header_cache',source.id,header_signature))
             if source.content_object_id is not None:
                 content_items.setdefault(source.content_object_id, set()).add(source.oa_item_id)
-        for artifact in db.scalars(select(ParseArtifact).order_by(ParseArtifact.id)):
+        artifacts = select(ParseArtifact).order_by(ParseArtifact.id)
+        contents = select(ContentObject).order_by(ContentObject.id)
+        if target_keys is not None:
+            artifacts = artifacts.where(ParseArtifact.content_object_id.in_(list(content_items)))
+            contents = contents.where(ContentObject.id.in_(list(content_items)))
+        for artifact in db.scalars(artifacts):
             for item_id in content_items.get(artifact.content_object_id, set()):
-                evidence.setdefault(item_id, []).append((artifact.id, artifact.product_sha256, artifact.lifecycle_status))
-        for content in db.scalars(select(ContentObject)):
+                evidence.setdefault(item_id, []).append((artifact.id, artifact.product_sha256, artifact.lifecycle_status, artifact.output_relpath))
+        for content in db.scalars(contents):
             for item_id in content_items.get(content.id, set()):
                 evidence.setdefault(item_id, []).append(('active', content.id, content.active_parse_artifact_id))
         reviews = {}
-        for review in db.scalars(select(TitleReviewEvidence).order_by(TitleReviewEvidence.id)):
+        review_query = select(TitleReviewEvidence).order_by(TitleReviewEvidence.id)
+        item_query = select(OAItem.oa_item_key, OAItem.id, OAItem.document_number)
+        manifest_query = select(OAManifestItem).order_by(OAManifestItem.id)
+        if target_keys is not None:
+            review_query = review_query.where(TitleReviewEvidence.oa_item_key.in_(target_keys))
+            item_query = item_query.where(OAItem.oa_item_key.in_(target_keys))
+            # Include naming peers, since two equal titles on one day share a namespace.
+            dates = set(db.scalars(select(func.date(OAManifestItem.initiated_at)).where(
+                OAManifestItem.oa_item_key.in_(target_keys))))
+            same_day = func.date(OAManifestItem.initiated_at).in_(dates - {None})
+            if None in dates:
+                same_day = or_(same_day, OAManifestItem.initiated_at.is_(None))
+            manifest_query = manifest_query.where(same_day)
+        for review in db.scalars(review_query):
             reviews[(review.oa_item_key, review.title_sha256)] = hashlib.sha256(review.payload_json.encode()).hexdigest()
-        from oa_knowledge.db.models import OAItem
-        item_ids = dict(db.execute(select(OAItem.oa_item_key, OAItem.id)).all())
-        rows = list(db.scalars(select(OAManifestItem).order_by(OAManifestItem.id)))
+        items = {key: (item_id, number) for key, item_id, number in db.execute(item_query)}
+        rows = list(db.scalars(manifest_query))
         from oa_knowledge.source_library import directory_names, CLASSIFIER_IMPLEMENTATION_SHA256
+        from oa_knowledge.archive_classification import ArchiveRules
+        from oa_knowledge.classification.regional import private_routing_config
+        from oa_knowledge.source_library.text_helpers import load_group_assignment_policy
+        regional = private_routing_config(settings)
+        assignment_policy = load_group_assignment_policy(settings, ArchiveRules(json.loads(plan.spec_json)))
+        _, assignment_digest = assignment_policy
+        from oa_knowledge.classification.private_config import archive_review_rules
+        review_rules = archive_review_rules(settings)
+        policy_digest = hashlib.sha256(json.dumps([regional, assignment_digest, review_rules], sort_keys=True).encode()).hexdigest()
         names = directory_names(rows)
         for row in rows:
             if target_keys is not None and row.oa_item_key not in target_keys:
                 continue
             if row.oa_item_key in manual:
+                failures.pop(row.oa_item_key, None)
                 counts['manual'] += 1
                 continue
             if row.processing_status not in {'downloaded', 'no_attachment'} or row.matched_exclusion_keyword:
+                failures.pop(row.oa_item_key, None)
                 continue
             signature = hashlib.sha256(json.dumps([
-                CLASSIFIER_REVISION, CLASSIFIER_IMPLEMENTATION_SHA256, plan.source_sha256, plan.spec_json, row.title, str(row.initiated_at), str(row.completed_at),
-                evidence.get(item_ids.get(row.oa_item_key), []), names[row.oa_item_key],
+                CLASSIFIER_REVISION, CLASSIFIER_IMPLEMENTATION_SHA256, REFRESH_POLICY_REVISION,
+                policy_digest, plan.source_sha256, plan.spec_json, row.title, str(row.initiated_at), str(row.completed_at),
+                row.sender, row.workitem_id_text, row.processing_status,
+                evidence.get(items.get(row.oa_item_key, (None, None))[0], []), names[row.oa_item_key],
+                items.get(row.oa_item_key, (None, None))[1],
                 reviews.get((row.oa_item_key, hashlib.sha256(row.title.encode()).hexdigest())),
             ], ensure_ascii=False).encode()).hexdigest()
             if checked.get(row.oa_item_key) == signature:
+                failures.pop(row.oa_item_key, None)
                 continue
+            prior_failure = failures.get(row.oa_item_key, {})
+            if prior_failure.get("signature") == signature:
+                if prior_failure.get("needs_review"):
+                    continue
+                retry_at = prior_failure.get("retry_at")
+                if retry_at and datetime.fromisoformat(retry_at) > datetime.now(timezone.utc):
+                    continue
             if counts['evaluated'] >= limit:
                 break
             active = db.scalar(select(PipelineTask.id).where(
@@ -184,7 +284,9 @@ def refresh_classification(settings, engine, *, limit=25, target_keys=None):
             prior = [json.loads(record.result_json) for record in prior_records]
             previous = max(prior, key=library_result_priority) if prior else {}
             try:
-                candidate = classify_library_item(db, settings, row, plan=plan, names=names, persist=False)
+                candidate = classify_library_item(db, settings, row, plan=plan, names=names, persist=False,
+                                                  review_rules=review_rules, regional_config=regional,
+                                                  assignment_policy=assignment_policy)
                 db.commit()  # End the read snapshot before acquiring the writer.
                 from oa_knowledge.db.engine import begin_immediate
                 begin_immediate(db)
@@ -212,8 +314,11 @@ def refresh_classification(settings, engine, *, limit=25, target_keys=None):
                 changes.append({'oa_item_key': str(row.oa_item_key), 'outcome': outcome,
                                 'previous': previous, 'candidate': candidate, 'input_sha256': signature})
                 checked[row.oa_item_key] = signature
-            except (OSError, ValueError):
+                failures.pop(row.oa_item_key, None)
+            except (OSError, ValueError) as exc:
                 counts['failed'] += 1
+                failures[row.oa_item_key] = _failure_state(prior_failure, signature, exc)
+                db.rollback()
         db.commit()
     if changes:
         from uuid import uuid4
@@ -221,7 +326,7 @@ def refresh_classification(settings, engine, *, limit=25, target_keys=None):
         atomic_write_bytes(json.dumps({'revision': CLASSIFIER_REVISION, 'plan_id': plan_id,
                                       'counts': counts, 'items': changes}, ensure_ascii=False).encode(),
                            settings.runtime_root, report_name)
-    state = {'revision': CLASSIFIER_REVISION, 'plan_id': plan_id, 'checked': checked,
+    state = {'revision': CLASSIFIER_REVISION, 'plan_id': plan_id, 'checked': checked, 'failures': failures,
              'updated_at': datetime.now(timezone.utc).isoformat(), 'last_batch': counts,
              'totals': {key: state.get('totals', {}).get(key, 0) + value for key, value in counts.items()}}
     atomic_write_bytes(json.dumps(state, ensure_ascii=False).encode(), settings.runtime_root, path.name)

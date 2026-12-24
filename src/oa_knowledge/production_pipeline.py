@@ -6,14 +6,14 @@ import json
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import Integer, and_, case, cast, exists, func, or_, select, update
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from oa_knowledge.constants import LEASE_TTL
+from oa_knowledge.db.engine import acquire_claim_writer, begin_immediate
 from oa_knowledge.archive_migration_campaign import SAFE_AUDIT_STATUSES, SAFE_COMPARISON_REASONS
 from oa_knowledge.db.models import (
     ArchivedFile, ContentObject, CuratedRun, ItemOccurrence, OAItem, OAManifestItem,
-    OnlineAuditItem, OnlineAuditRun, ParseArtifact, PipelineEvent, PipelineTask,
+    OnlineAuditItem, OnlineAuditRun, ParseArtifact, ParseJob, PipelineEvent, PipelineTask,
 )
 from oa_knowledge.source_roles import MARKDOWN_SOURCE_ROLES
 
@@ -42,23 +42,55 @@ class ProductionQueue:
         self.engine = engine
 
     def enqueue(self, queue_name: str, logical_item_key: str, stage: str, idempotency_key: str, *, payload: dict | None = None) -> int:
+        return self._enqueue_once(queue_name, logical_item_key, stage, idempotency_key, payload)[0]
+
+    def enqueue_delivery(self, key: str, signature: str, *, inventory_id: int | None = None) -> bool:
+        """Share one normal delivery per archived version across audit and daily ingestion."""
+        payload = {"archive_content_signature": signature, "local_delivery": True}
+        if inventory_id is not None:
+            payload["daily_inventory_job_id"] = inventory_id
+        _, created = self._enqueue_once(
+            "markdown_delivery", key, "attachment_inventory", f"markdown:{key}:{signature}:v1", payload,
+            origin="daily_inventory" if inventory_id is not None else "archive_verify",
+        )
+        return created
+
+    def _enqueue_once(self, queue_name, logical_item_key, stage, idempotency_key, payload, *, origin=None) -> tuple[int, bool]:
         if queue_name not in QUEUE_PRIORITY:
             raise ValueError(f"unsupported queue: {queue_name}")
         with Session(self.engine) as session:
-            existing = session.scalar(select(PipelineTask).where(PipelineTask.idempotency_key == idempotency_key))
-            if existing:
-                return existing.id
+            lookup = select(PipelineTask.id).where(PipelineTask.idempotency_key == idempotency_key)
+            if not origin and (existing := session.scalar(lookup)) is not None:
+                return existing, False
+            begin_immediate(session)
+            existing = session.scalar(lookup)
+            if existing is not None:
+                if origin:
+                    self._record_delivery_origin(session, session.get(PipelineTask, existing), origin)
+                    session.commit()
+                return existing, False
             task = PipelineTask(queue_name=queue_name, priority=QUEUE_PRIORITY[queue_name], logical_item_key=logical_item_key,
                                 stage=stage, idempotency_key=idempotency_key, payload_json=json.dumps(payload or {}, ensure_ascii=False))
             if (payload or {}).get('local_delivery'):
                 task.status = 'local_queued'
             session.add(task)
-            try:
-                session.commit()
-            except IntegrityError:
-                session.rollback()
-                return session.scalar(select(PipelineTask.id).where(PipelineTask.idempotency_key == idempotency_key))
-            return task.id
+            session.flush()
+            task_id = task.id
+            if origin:
+                self._record_delivery_origin(session, task, origin)
+            session.commit()
+            return task_id, True
+
+    @staticmethod
+    def _record_delivery_origin(session, task, origin):
+        # Each entry point leaves one event, even if another producer won the race.
+        payload = json.loads(task.payload_json or "{}")
+        origins = payload.setdefault("delivery_origins", [])
+        if origin not in origins:
+            origins.append(origin)
+            task.payload_json = json.dumps(payload, ensure_ascii=False)
+            session.add(PipelineEvent(task_id=task.id, event_type=f"requested_by_{origin}",
+                                      stage=task.stage, status=task.status))
 
     def retire_non_core_tasks(self) -> int:
         """Park queued legacy stages without deleting their diagnostic history."""
@@ -507,12 +539,18 @@ class ProductionQueue:
                 (PipelineTask.queue_name.in_(("realtime_pending", "realtime_done")), PipelineTask.updated_at),
                 else_=PipelineTask.created_at,
             )
-            row = session.scalar(select(PipelineTask).where(*conditions).order_by(
+            candidate = select(PipelineTask).where(*conditions).order_by(
                 PipelineTask.priority, realtime_done_stage, history_wave,
                 history_stage, fair_order, PipelineTask.id,
-            ).limit(1))
+            ).limit(1)
+            if session.scalar(candidate.with_only_columns(PipelineTask.id)) is None or not acquire_claim_writer(session):
+                return None
+            if self.historical_paused(session):
+                candidate = candidate.where(PipelineTask.queue_name != "historical_done_backfill")
+            row = session.scalar(candidate)
             if row is None:
                 return None
+            now = datetime.now(timezone.utc)
             row.status = "running"; row.lease_owner = owner; row.lease_expires_at = now + timedelta(seconds=lease_seconds)
             row.started_at = row.started_at or now; row.attempts += 1
             session.add(PipelineEvent(task_id=row.id, event_type="claimed", stage=row.stage, status="running"))
@@ -571,14 +609,34 @@ class ProductionQueue:
             session.add(PipelineEvent(task_id=row.id, event_type="completed", stage=row.stage, status="completed"))
             session.commit()
 
-    def fail(self, task_id: int, owner: str, error_code: str, detail: str, *, recoverable: bool = True) -> None:
+    def fail(self, task_id: int, owner: str, error_code: str, detail: str, *, recoverable: bool = True,
+             retry_parse_ids: tuple[int, ...] | None = None) -> None:
         with Session(self.engine) as session:
+            if retry_parse_ids is not None:
+                begin_immediate(session)
             row = self._owned(session, task_id, owner)
             auth_retry = recoverable and error_code in {"OA_AUTH_EXPIRED", "AUTH_REQUIRED"}
             transient_retry = recoverable and error_code in {
                 "PIPELINE_RESOURCE_BUSY", "BROWSER_CLOSED", "OA_TIMEOUT",
             }
             can_retry = auth_retry or transient_retry or recoverable and row.attempts < row.max_attempts
+            if retry_parse_ids is not None:
+                # Stage advances reset task.attempts. The durable per-file count
+                # bounds retries even when other attachments were successful.
+                jobs = list(session.scalars(self._retryable_parses(row).where(
+                    ParseJob.id.in_(retry_parse_ids), ParseJob.attempts < row.max_attempts,
+                ))) if recoverable and retry_parse_ids else []
+                can_retry = bool(jobs)
+                if jobs:
+                    row.attempts = min(job.attempts for job in jobs)
+                    row.stage = "parse"
+                    for job in jobs:
+                        job.status = "queued"
+                        job.error_code = None
+                elif recoverable:
+                    payload = json.loads(row.payload_json or "{}")
+                    payload["parked_parse_ids"] = retry_parse_ids
+                    row.payload_json = json.dumps(payload, ensure_ascii=False)
             row.status = "queued" if can_retry else "failed"; row.error_code = error_code; row.last_error = detail[:1000]; row.recoverable = recoverable
             if can_retry and json.loads(row.payload_json or '{}').get('local_delivery'):
                 row.status = 'local_queued'
@@ -588,6 +646,13 @@ class ProductionQueue:
             session.add(PipelineEvent(task_id=row.id, event_type="retry_scheduled" if can_retry else "failed", stage=row.stage, status=row.status,
                                       details_json=json.dumps({"error_code": error_code, "recoverable": recoverable})))
             session.commit()
+
+    @staticmethod
+    def _retryable_parses(row: PipelineTask):
+        return select(ParseJob).join(ArchivedFile, ArchivedFile.id == ParseJob.file_id).join(
+            OAItem, OAItem.id == ArchivedFile.oa_item_id,
+        ).where(OAItem.oa_item_key == row.logical_item_key, ParseJob.status == "failed",
+                ParseJob.error_code == "parse_retryable")
 
     def retry_failed(self) -> int:
         """Retry only recoverable failures; review-gated tasks need a scoped action."""
@@ -599,6 +664,14 @@ class ProductionQueue:
             )))
             for row in rows:
                 payload = json.loads(row.payload_json or '{}')
+                if row.error_code == "PARSE_FAILED" and payload.get("parked_parse_ids"):
+                    row.stage = "attachment_inventory"
+                    parked = payload.pop("parked_parse_ids")
+                    row.payload_json = json.dumps(payload, ensure_ascii=False)
+                    for job in session.scalars(self._retryable_parses(row).where(ParseJob.id.in_(parked))):
+                        job.status = "queued"
+                        job.error_code = None
+                        job.attempts = 0
                 row.status = 'local_queued' if payload.get('local_delivery') else 'queued'
                 row.attempts = 0
                 row.error_code = row.last_error = row.next_retry_at = row.finished_at = None

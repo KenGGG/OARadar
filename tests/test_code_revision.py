@@ -28,6 +28,29 @@ def test_fingerprint_depends_on_names_and_contents_not_iteration_order(tmp_path)
     assert first!=fingerprint(tmp_path,[a,b])
 
 
+def test_repeated_heartbeat_hashes_only_on_change_or_periodic_check(tmp_path, monkeypatch):
+    from oa_knowledge import code_revision
+    calls = []
+    now = [0]
+    monkeypatch.setattr(code_revision, "PACKAGE", tmp_path)
+    monkeypatch.setattr(code_revision, "monotonic", lambda: now[0])
+
+    def count(root, files):
+        calls.append(1)
+        return fingerprint(root, files)
+
+    monkeypatch.setattr(code_revision, "fingerprint", count)
+    file = tmp_path / "synthetic.py"
+    file.write_text("a = 1")
+    initial = code_revision.package_fingerprint()
+    assert code_revision.package_fingerprint() == initial and len(calls) == 1
+    file.write_text("a = 23")
+    assert code_revision.package_fingerprint() != initial and len(calls) == 2
+    now[0] += 301
+    code_revision.package_fingerprint()
+    assert len(calls) == 3
+
+
 def test_classifier_cache_is_invalidated_by_implementation_change(tmp_path,monkeypatch):
     import oa_knowledge.source_library as library
     settings,engine=setup_case(tmp_path,'合成材料','普通附件')

@@ -60,6 +60,23 @@ def test_merged_dispatch_preserves_other_primary_documents(tmp_path, combined, m
             assert result['archive_organization'] is None
         else:
             assert result['archive_organization'] == '合成监管局'
+        if combined and not mapped and named is True:
+            spec['mappings']['group_organizations'][0]['issuer_name_pattern'] = other_name
+            plan.spec_json = json.dumps(spec, ensure_ascii=False)
+            plan.source_sha256 = hashlib.sha256(plan.spec_json.encode()).hexdigest()
+            mixed = classify_library_item(db, settings, db.scalar(select(OAManifestItem)))
+            assert mixed['archive_category_id'] == 'UNKNOWN'
+            assert mixed['needs_review']
+            spec['mappings']['group_organizations'].clear()
+            for suffix in ['甲', '乙']:
+                spec['mappings']['external_organizations'].append(dict(
+                    id='外部' + suffix, name='合成机构' + suffix, issuer_name_pattern=other_name,
+                    document_code_pattern='档' + suffix))
+            plan.spec_json = json.dumps(spec, ensure_ascii=False)
+            plan.source_sha256 = hashlib.sha256(plan.spec_json.encode()).hexdigest()
+            ambiguous = classify_library_item(db, settings, db.scalar(select(OAManifestItem)))
+            assert ambiguous['archive_category_id'] == 'UNKNOWN'
+            assert ambiguous['needs_review']
 
 
 @pytest.mark.parametrize('mechanism', ['form_labels', 'title_filename', 'ambiguous_title', 'explicit_other_body', 'explicit_labeled_other_body', 'weak_title_main'])

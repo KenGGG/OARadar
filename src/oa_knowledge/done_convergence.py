@@ -13,7 +13,7 @@ from oa_knowledge.db.models import ArchivedFile, ClassificationDecision, OAItem,
 from oa_knowledge.production_pipeline import QUEUE_PRIORITY
 from oa_knowledge.storage_paths import resolve_data_path
 from oa_knowledge.source_roles import MARKDOWN_SOURCE_ROLES
-from oa_knowledge.web.delivery_facts import delivery_facts_map
+from oa_knowledge.delivery_facts import delivery_facts_map
 
 
 _DOWNLOAD_STAGES = frozenset({"done_capture_and_archive", "archive_verify"})

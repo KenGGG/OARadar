@@ -37,6 +37,13 @@ def _is_ignored(path: str) -> bool:
 def test_public_private_git_boundary() -> None:
     local_only = (
         "data/example.db",
+        ".audit-test-synthetic/results.txt",
+        ".test-tmp-synthetic/results.txt",
+        "synthetic.db-journal",
+        "synthetic.sqlite3-shm",
+        "synthetic.sqlite-wal",
+        "synthetic-profile/Network/Cookies",
+        "synthetic-profile/Network/Cookies-journal",
         "private/internal.md",
         "config.yaml",
         ".env",
@@ -57,6 +64,33 @@ def test_public_private_git_boundary() -> None:
 
     assert {path for path in local_only if not _is_ignored(path)} == set()
     assert {path for path in public if _is_ignored(path)} == set()
+
+
+def test_release_scanner_blocks_case_variants_and_sqlite_sidecars():
+    scanner = _load_release_scanner()
+    for relative in ("Data/item.bin", "BROWSER-PROFILE-test/file", "folder/COOKIES",
+                     "fixture.SQLITE3-WAL", "local.sqlite-shm", "local.DB-journal",
+                     ".AUDIT-TEST-synthetic/results.txt", ".test-tmp-synthetic/results.txt"):
+        assert scanner._forbidden_path(relative), relative
+
+
+def test_release_scanner_checks_bom_encoded_text(tmp_path):
+    import codecs
+    scanner = _load_release_scanner()
+    sample = "合成文档\nhttps://synthetic." + "corp/\n"
+    path = tmp_path / "sample.md"
+    for encoding, marker in (("utf-16-le", codecs.BOM_UTF16_LE), ("utf-16-be", codecs.BOM_UTF16_BE),
+                             ("utf-32-le", codecs.BOM_UTF32_LE), ("utf-32-be", codecs.BOM_UTF32_BE)):
+        path.write_bytes(marker + sample.encode(encoding))
+        assert scanner.scan_paths([path], tmp_path) == [scanner.Finding("sample.md", "non_public_host", 2)]
+
+
+def test_release_scanner_flags_unreadable_text_without_printing_contents(tmp_path):
+    scanner = _load_release_scanner()
+    path = tmp_path / "sample.md"
+    for payload in (b"synthetic\xff", "synthetic".encode("utf-16-le")):
+        path.write_bytes(payload)
+        assert scanner.scan_paths([path], tmp_path) == [scanner.Finding("sample.md", "unreadable_text")]
 
 
 def test_example_config_is_synthetic() -> None:
@@ -90,6 +124,7 @@ def test_code_defaults_do_not_embed_a_real_oa_endpoint() -> None:
 def test_release_scanner_rejects_forbidden_paths(tmp_path: Path) -> None:
     scanner = _load_release_scanner()
     paths = [
+        tmp_path / ".env",
         tmp_path / "archive.db",
         tmp_path / "runtime.log",
         tmp_path / "private" / "report.md",
@@ -103,6 +138,7 @@ def test_release_scanner_rejects_forbidden_paths(tmp_path: Path) -> None:
     findings = scanner.scan_paths(paths, root=tmp_path)
 
     assert {(finding.path, finding.rule) for finding in findings} == {
+        (".env", "forbidden_path"),
         ("archive.db", "forbidden_path"),
         ("runtime.log", "forbidden_path"),
         ("private/report.md", "forbidden_path"),
@@ -119,6 +155,7 @@ def test_release_scanner_detects_sensitive_content_without_echoing_it(tmp_path: 
         "token.txt": f"api_key = \"{secret}\"\n",  # public-release: synthetic
         "cookie.txt": "Cookie: sessionid=synthetic-session-value\n",  # public-release: synthetic
         "path.txt": "/home/alice/private/config.yaml\n",  # public-release: synthetic
+        "winpath.txt": "C:\\Users\\alice\\private\\config.yaml\n",  # public-release: synthetic
         "query.txt": "https://oa.example.invalid/list?fragmentId=1234567890123456\n",  # public-release: synthetic
     }
     paths: list[Path] = []
@@ -150,6 +187,19 @@ def test_release_scanner_rejects_embedded_source_identifiers(tmp_path: Path) -> 
     assert scanner.scan_paths([path], root=tmp_path) == [
         scanner.Finding("src/module.py", "embedded_long_identifier", 1)
     ]
+
+
+def test_release_scanner_detects_bare_hosts_and_protocol_relative_urls(tmp_path: Path) -> None:
+    scanner = _load_release_scanner()
+    path = tmp_path / "tests" / "notes.txt"
+    path.parent.mkdir()
+    path.write_text(
+        "host = synthetic-department." "cn.  # public-release: synthetic\n"
+        "asset = //synthetic-agency." "io/image\n",
+        encoding="utf-8",
+    )
+    findings = scanner.scan_paths([path], root=tmp_path)
+    assert [(finding.rule, finding.line) for finding in findings] == [("non_public_host", 1), ("non_public_host", 2)]
 
 
 def test_release_scanner_allows_reserved_and_loopback_examples(tmp_path: Path) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -39,11 +40,16 @@ def upsert_manifest_page(
 ) -> None:
     """Persist one OA list page before any detail work for that page starts."""
     now = synced_at or datetime.now(timezone.utc)
+    keys = {source.oa_item_key for source in items}
+    archived_items = {item.oa_item_key: item for item in session.scalars(
+        select(OAItem).where(OAItem.oa_item_key.in_(keys)))}
+    manifest = {row.oa_item_key: row for row in session.scalars(
+        select(OAManifestItem).where(OAManifestItem.oa_item_key.in_(keys)))}
     for source in items:
-        archived = session.scalar(select(OAItem).where(OAItem.oa_item_key == source.oa_item_key))
+        archived = archived_items.get(source.oa_item_key)
         if archived is not None and source.created_at is not None:
             archived.initiated_at = source.created_at
-        row = session.scalar(select(OAManifestItem).where(OAManifestItem.oa_item_key == source.oa_item_key))
+        row = manifest.get(source.oa_item_key)
         if row is None:
             row = OAManifestItem(
                 oa_item_key=source.oa_item_key,
@@ -60,6 +66,7 @@ def upsert_manifest_page(
                 processing_status="discovered",
             )
             session.add(row)
+            manifest[source.oa_item_key] = row
         else:
             row.workitem_id_text = source.workitem_id_text or row.workitem_id_text
             row.title = source.title
@@ -108,11 +115,16 @@ def classify_manifest(session: Session, keywords: tuple[str, ...], data_root: Pa
     return manifest_counts(session)
 
 
-def classify_manifest_rows(session: Session, rows: list[OAManifestItem], keywords: tuple[str, ...], data_root: Path) -> None:
+def classify_manifest_rows(session: Session, rows: list[OAManifestItem], keywords: tuple[str, ...], data_root: Path,
+                           *, prepare_download: bool = False) -> None:
     """Classify a persisted page and verify reuse without requiring final reconciliation."""
     from oa_knowledge.title_screening import active_context
-    screening = active_context(session)
+    screening = active_context(session, include_archive=not prepare_download)
+    archives = _archive_evidence(session, [row.oa_item_key for row in rows])
     for row in rows:
+        if row.processing_status == "depth_limit_reached":
+            continue
+        evidence = archives.get(row.oa_item_key)
         decision = screening.decision(row) if screening else None
         if row.processing_status == "skipped" and (row.matched_exclusion_keyword or "").startswith("manual:") and not (decision and decision.get("manual_override")):
             continue
@@ -120,7 +132,7 @@ def classify_manifest_rows(session: Session, rows: list[OAManifestItem], keyword
         if keyword:
             # An exclusion controls future retrieval; verified historical
             # originals retain their independently established state.
-            if not reuse_existing_archive(session, row, data_root):
+            if not _reuse_archive(row, data_root, evidence):
                 row.processing_status = "skipped"
             row.matched_exclusion_keyword = keyword
             row.last_error = None
@@ -131,21 +143,42 @@ def classify_manifest_rows(session: Session, rows: list[OAManifestItem], keyword
             row.processing_status = "pending_download"
         if (
             row.processing_status in {"downloaded", "no_attachment"}
-            and not verified_archive_exists(session, row, data_root)
+            and not _verified_archive_exists(row, data_root, evidence)
         ):
             row.processing_status = "download_failed"
             row.failure_stage = "local_verification"
             row.last_error = "verified archive file is missing"
         if row.processing_status in {"pending_download", "download_failed"}:
-            reuse_existing_archive(session, row, data_root)
-    session.flush()
+            _reuse_archive(row, data_root, evidence)
+    if not prepare_download:
+        session.flush()
+
+
+def _archive_evidence(session: Session, keys: list[str]) -> dict:
+    """Fetch just the fields needed for local presence checks in bounded batches."""
+    archives = {}
+    files = defaultdict(list)
+    for offset in range(0, len(keys), 500):
+        for item in session.execute(select(OAItem.oa_item_key, OAItem.archive_relpath,
+                                           ArchivedFile.id, ArchivedFile.download_status,
+                                           ArchivedFile.local_relpath, ArchivedFile.file_role)
+                                    .outerjoin(ArchivedFile, ArchivedFile.oa_item_id == OAItem.id)
+                                    .where(OAItem.oa_item_key.in_(keys[offset:offset+500]))):
+            key = item.oa_item_key
+            if item.id is not None:
+                files[key].append(item)
+            archives[key] = (item.archive_relpath, files[key])
+    return archives
 
 
 def reuse_existing_archive(session: Session, row: OAManifestItem, data_root: Path) -> bool:
-    item = session.scalar(select(OAItem).where(OAItem.oa_item_key == row.oa_item_key))
-    if item is None or not item.archive_relpath:
+    return _reuse_archive(row, data_root, _archive_evidence(session, [row.oa_item_key]).get(row.oa_item_key))
+
+
+def _reuse_archive(row, data_root, evidence) -> bool:
+    if not evidence or not evidence[0] or row.processing_status == "depth_limit_reached":
         return False
-    files = session.scalars(select(ArchivedFile).where(ArchivedFile.oa_item_id == item.id)).all()
+    archive_relpath, files = evidence
     if not files:
         if row.no_attachment_confirmed:
             row.processing_status = "no_attachment"
@@ -155,7 +188,7 @@ def reuse_existing_archive(session: Session, row: OAManifestItem, data_root: Pat
         return False
     if any(f.download_status != "verified" or not f.local_relpath or not (data_root / f.local_relpath).is_file() for f in files):
         return False
-    row.archive_relpath = item.archive_relpath
+    row.archive_relpath = archive_relpath
     if any(f.file_role in ATTACHMENT_ROLES for f in files):
         row.processing_status = "downloaded"
     elif row.no_attachment_confirmed:
@@ -168,14 +201,17 @@ def reuse_existing_archive(session: Session, row: OAManifestItem, data_root: Pat
 
 
 def verified_archive_exists(session: Session, row: OAManifestItem, data_root: Path) -> bool:
+    return _verified_archive_exists(row, data_root, _archive_evidence(session, [row.oa_item_key]).get(row.oa_item_key))
+
+
+def _verified_archive_exists(row, data_root, evidence) -> bool:
+    if row.processing_status == "depth_limit_reached":
+        return False
     if row.processing_status == "no_attachment" and row.no_attachment_confirmed:
         return True
-    if not row.archive_relpath:
+    if not row.archive_relpath or not evidence:
         return False
-    item = session.scalar(select(OAItem).where(OAItem.oa_item_key == row.oa_item_key))
-    if item is None:
-        return False
-    files = session.scalars(select(ArchivedFile).where(ArchivedFile.oa_item_id == item.id)).all()
+    _, files = evidence
     return bool(files) and all(
         f.download_status == "verified" and f.local_relpath and (data_root / f.local_relpath).is_file()
         for f in files

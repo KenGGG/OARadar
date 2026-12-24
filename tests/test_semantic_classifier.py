@@ -39,12 +39,12 @@ _EXTERNAL = """{
   "classification_status":"classified",
   "content_origin":"external",
   "flow_type":"external_inbound",
-  "canonical_issuer":"示例市工业和信息化局",
+  "canonical_issuer":"澄川市工业和信息化局",
   "business_category":null,
   "document_type":"通知",
   "confidence":0.96,
   "review_current":"classify",
-  "evidence":[{"source":"附件01","type":"signature","summary":"文尾落款为示例市工业和信息化局"}],
+  "evidence":[{"source":"附件01","type":"signature","summary":"文尾落款为澄川市工业和信息化局"}],
   "reason":"落款能够识别发文机关。"
 }"""
 
@@ -52,10 +52,10 @@ _EXTERNAL = """{
 def _package() -> SemanticPackage:
     return SemanticPackage(
         oa_item_key="done:synthetic",
-        title="示例市工业和信息化局关于开展服务企业工作的通知",
+        title="澄川市工业和信息化局关于开展服务企业工作的通知",
         document_number="澄工信函〔2025〕18号",
         attachment_names=("通知.pdf",),
-        parsed_attachments=(("附件01", "示例市工业和信息化局\n\n关于开展服务企业工作的通知\n\n示例市工业和信息化局"),),
+        parsed_attachments=(("附件01", "澄川市工业和信息化局\n\n关于开展服务企业工作的通知\n\n澄川市工业和信息化局"),),
         parse_artifact_hashes=("a" * 64,),
         current_classification=None,
     )
@@ -83,7 +83,7 @@ def test_allowed_public_package_uses_local_model_with_minimal_payload(tmp_path: 
     )
 
     assert result.provider == "local_qwen"
-    assert result.outcome.canonical_issuer == "示例市工业和信息化局"
+    assert result.outcome.canonical_issuer == "澄川市工业和信息化局"
     assert agnes.calls == []
     assert len(local.calls) == 1
     payload = local.calls[0][1]
@@ -130,7 +130,7 @@ def test_public_package_local_schema_invalid_response_is_retried_once(tmp_path: 
     )
 
     assert result.outcome is not None
-    assert result.outcome.canonical_issuer == "示例市工业和信息化局"
+    assert result.outcome.canonical_issuer == "澄川市工业和信息化局"
     assert len(local.calls) == 2
     assert agnes.calls == []
 

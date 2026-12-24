@@ -1,3 +1,4 @@
+import { keyedValues } from "../lib/keys"
 import type { ReactNode } from "react"
 
 function cells(line: string): string[] {
@@ -41,17 +42,21 @@ export function MarkdownPreview({ text }: { text: string }) {
       index += 2
       const rows: string[][] = []
       while (index < lines.length && lines[index].includes("|") && lines[index].trim()) rows.push(cells(lines[index++]))
-      blocks.push(<table key={blocks.length}><thead><tr>{headers.map((value, i) => <th key={i}>{value}</th>)}</tr></thead><tbody>{rows.map((row, i) => <tr key={i}>{row.map((value, j) => <td key={j}>{value}</td>)}</tr>)}</tbody></table>)
+      blocks.push(<table key={blocks.length}><thead><tr>{keyedValues(headers).map(({ key, value }) => <th key={key} scope="col">{value}</th>)}</tr></thead><tbody>{keyedValues(rows, row => JSON.stringify(row)).map(({ key: rowKey, value: row }) => <tr key={rowKey}>{keyedValues(row).map(({ key, value }) => <td key={key}>{value}</td>)}</tr>)}</tbody></table>)
       continue
     }
     const first = line.match(listItem)
     if (first) {
       const ordered = /^\s*\d+[.)]/.test(line)
-      const entries: string[] = []
-      while (index < lines.length && lines[index].match(listItem) && /^\s*\d+[.)]/.test(lines[index]) === ordered) {
-        entries.push(lines[index++].match(listItem)![1])
+      const entries: string[] = [first[1]]
+      index++
+      while (index < lines.length && /^\s*\d+[.)]/.test(lines[index]) === ordered) {
+        const entry = lines[index].match(listItem)
+        if (!entry) break
+        entries.push(entry[1])
+        index++
       }
-      const children = entries.map((value, i) => <li key={i}>{value}</li>)
+      const children = keyedValues(entries).map(({ key, value }) => <li key={key}>{value}</li>)
       blocks.push(ordered ? <ol key={blocks.length}>{children}</ol> : <ul key={blocks.length}>{children}</ul>)
       continue
     }

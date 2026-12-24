@@ -1,17 +1,22 @@
 """Daily read-only Done inventory, screened downloads, and local delivery handoff."""
 from __future__ import annotations
 
-import json,os,hashlib
-import subprocess,sys
+import json
+import os
+import subprocess
+import sys
+from collections import defaultdict
 from datetime import datetime,timedelta,timezone
 from zoneinfo import ZoneInfo
 from sqlalchemy import select,func
 from sqlalchemy.orm import Session
 
 from oa_knowledge.archive.writer import atomic_write_bytes
-from oa_knowledge.db.engine import create_db_engine
-from oa_knowledge.db.models import OperationJob,OAManifestItem,OAItem,ArchivedFile,PipelineTask
-from oa_knowledge.done_collection import start_collection,control_collection
+from oa_knowledge.code_revision import package_fingerprint
+from oa_knowledge.db.engine import create_db_engine, schema_revision
+from oa_knowledge.db.models import OperationJob, OAManifestItem, OAItem, ArchivedFile
+from oa_knowledge.done_archive import archive_content_signature
+from oa_knowledge.done_collection import CollectionBusy, start_collection, control_collection
 from oa_knowledge.production_pipeline import ProductionQueue
 from oa_knowledge.web.local_conversion import process_running
 
@@ -80,16 +85,30 @@ def ensure_local_delivery(settings,config_path):
 class DailyDoneRunner:
     def __init__(self,settings):
         self.settings=settings;self.engine=create_db_engine(settings.database_path)
-        self.path=settings.runtime_root/'daily-done.json'
-        try:self.state=json.loads(self.path.read_text(encoding='utf8'))
-        except (OSError,ValueError):self.state={}
+        self.heartbeat_path = settings.runtime_root / 'daily-done.json'
+        self.path = settings.runtime_root / 'daily-done-checkpoint.json'
+        checkpoint = self.path if self.path.exists() else self.heartbeat_path
+        self.state = json.loads(checkpoint.read_text(encoding='utf8')) if checkpoint.exists() else {}
+        self._checkpoint = None
+        self._version = dict(loaded_code_sha256=package_fingerprint(), schema_revision=schema_revision(self.engine))
 
     def close(self):self.engine.dispose()
 
     def _save(self,now):
-        self.state.update(heartbeat_at=now.isoformat(),pid=os.getpid(),
+        # A full inventory baseline can be hundreds of KB. It changes only at
+        # a phase transition. Never put identifiers in the heartbeat.
+        if self.state.get('status') != 'waiting':
+            self.state.pop('wait_reason', None)
+        if self.state.get('status') != 'controller_error':
+            self.state.pop('last_error_code', None)
+        self.state.update(**self._version, heartbeat_at=now.isoformat(),pid=os.getpid(),
             next_run_at=next_daily_run(now,self.settings.daily_done.at_local_time,self.settings.app.timezone).isoformat())
-        atomic_write_bytes(json.dumps(self.state,ensure_ascii=False,indent=2).encode('utf8'),self.settings.runtime_root,self.path.name)
+        checkpoint = {key: value for key, value in self.state.items() if key not in ('heartbeat_at', 'next_run_at', 'pid')}
+        if checkpoint != self._checkpoint:
+            atomic_write_bytes(json.dumps(checkpoint, ensure_ascii=False).encode(), self.settings.runtime_root, self.path.name)
+            self._checkpoint = checkpoint
+        heartbeat = {key: value for key, value in self.state.items() if not key.startswith('baseline_')}
+        atomic_write_bytes(json.dumps(heartbeat, ensure_ascii=False).encode(), self.settings.runtime_root, self.heartbeat_path.name)
         from oa_knowledge.daily_done_report import poll_daily_reports
         try:
             poll_daily_reports(self.settings, self.engine, self.state, now)
@@ -114,30 +133,36 @@ class DailyDoneRunner:
                 if previous and previous.status in {'paused','auth_required'}:return previous.id
             raise
 
-    def _enqueue_delivery(self,job):
-        source_keys=job['params'].get('source_keys',[])
-        before=set(self.state.get('baseline_keys',[]));max_file=self.state.get('baseline_file_id',0)
-        queued=0;queue=ProductionQueue(self.engine)
-        with Session(self.engine)as db:
-            candidates=set(source_keys)-before
-            candidates.update(db.scalars(select(OAItem.oa_item_key).join(ArchivedFile).where(ArchivedFile.id>max_file,ArchivedFile.download_status=='verified')))
-            candidates.update(db.scalars(select(OAItem.oa_item_key).where(OAItem.id>self.state.get('baseline_item_id',0))))
+    def _enqueue_delivery(self, job):
+        source_keys = set(job['params'].get('source_keys', []))
+        candidates = source_keys.difference(self.state.get('baseline_keys', []))
+        with Session(self.engine) as db:
+            candidates.update(db.scalars(select(OAItem.oa_item_key).join(ArchivedFile).where(
+                ArchivedFile.id > self.state.get('baseline_file_id', 0), ArchivedFile.download_status == 'verified')))
+            candidates.update(db.scalars(select(OAItem.oa_item_key).where(OAItem.id > self.state.get('baseline_item_id', 0))))
             candidates.intersection_update(source_keys)
-            rows=list(db.scalars(select(OAManifestItem).where(OAManifestItem.oa_item_key.in_(candidates))))
-            for row in rows:
-                if row.processing_status not in {'downloaded','no_attachment'}or row.matched_exclusion_keyword:continue
-                item=db.scalar(select(OAItem).where(OAItem.oa_item_key==row.oa_item_key))
-                if item is None:continue
-                files=list(db.scalars(select(ArchivedFile).where(ArchivedFile.oa_item_id==item.id,
-                    ArchivedFile.download_status=='verified',ArchivedFile.id>max_file)))
-                if row.oa_item_key in before and item.id<=self.state.get('baseline_item_id',0)and not files:continue
-                version=hashlib.sha256(json.dumps([(str(f.id),f.sha256)for f in files]).encode()).hexdigest()
-                identity=f'daily-done:{row.oa_item_key}:{version}'
-                if db.scalar(select(PipelineTask.id).where(PipelineTask.idempotency_key==identity)) is not None:continue
-                queue.enqueue('markdown_delivery',row.oa_item_key,'attachment_inventory',identity,
-                    payload={'daily_inventory_job_id':self.state['inventory_job_id'],'local_delivery':True})
-                queued+=1
-        return queued
+            if not candidates:
+                return 0
+            rows = db.execute(select(OAManifestItem, OAItem).join(
+                OAItem, OAItem.oa_item_key == OAManifestItem.oa_item_key,
+            ).where(OAManifestItem.oa_item_key.in_(candidates), OAItem.source_channel == 'done',
+                    OAManifestItem.processing_status.in_(('downloaded', 'no_attachment')))).all()
+            files = defaultdict(list)
+            for file in db.scalars(select(ArchivedFile).where(ArchivedFile.oa_item_id.in_([item.id for _, item in rows]))):
+                files[file.oa_item_id].append(file)
+            # A new file makes an item a candidate. Its delivery identity covers
+            # all files, including verified older versions from a prior day.
+            deliveries = [(row.oa_item_key, archive_content_signature(row, item, files[item.id]))
+                          for row, item in rows if not row.matched_exclusion_keyword
+                          and (row.processing_status == 'no_attachment' or files[item.id])
+                          and all(file.download_status == 'verified' for file in files[item.id])]
+        queue = ProductionQueue(self.engine)
+        return sum(queue.enqueue_delivery(key, signature, inventory_id=self.state['inventory_job_id'])
+                   for key, signature in deliveries)
+
+    def _wait_for_collection(self, now, exc):
+        self.state.update(status='waiting', wait_reason=exc.reason, last_error=None)
+        return self._save(now)
 
     def _retry_inventory(self, now):
         retries = self.state.get('inventory_retry_count', 0)
@@ -210,8 +235,14 @@ class DailyDoneRunner:
                 if job['status']!='completed':
                     self.state.update(phase='finished',status='failed',last_error='已办清单未完整同步，未开始自动下载')
                     return self._save(now)
-                self.state['inventory_completed_at']=now.isoformat()
-                download=start_collection(self.settings,'done_download')
+                completed = job['finished_at'] or now
+                if completed.tzinfo is None:
+                    completed = completed.replace(tzinfo=timezone.utc)
+                self.state['inventory_completed_at'] = completed.isoformat()
+                try:
+                    download = start_collection(self.settings, 'done_download')
+                except CollectionBusy as exc:
+                    return self._wait_for_collection(now, exc)
                 self.state.update(phase='download',download_job_id=download['id'],status='downloading',last_error=None)
             else:
                 queued=self._enqueue_delivery(job)
@@ -225,8 +256,8 @@ class DailyDoneRunner:
             max_file=db.scalar(select(func.max(ArchivedFile.id)))or 0
             max_item=db.scalar(select(func.max(OAItem.id)))or 0
         try:identity=self._begin_inventory()
-        except ValueError:
-            self.state.update(status='waiting',last_error='等待当前 OA 操作结束后自动开始同步');return self._save(now)
+        except CollectionBusy as exc:
+            return self._wait_for_collection(now, exc)
         last=self.state.get('inventory_completed_at')
         self.state=dict(run_date=date,phase='inventory',status='syncing',inventory_job_id=identity,
                         baseline_keys=keys,baseline_file_id=max_file,baseline_item_id=max_item,inventory_completed_at=last)

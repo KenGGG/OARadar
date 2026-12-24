@@ -13,6 +13,7 @@ import zipfile
 from io import BytesIO
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote, unquote, urljoin, urlsplit
+from uuid import uuid4
 
 import httpx
 
@@ -131,7 +132,7 @@ def _extract_mineru_zip(payload: bytes, destination: Path) -> Path:
             for info, relative in members:
                 if relative.suffix.lower() == ".md" and not info.is_dir():
                     mentioned.update(markdown_crop_names(archive.read(info).decode("utf-8", errors="replace")))
-            destination.mkdir(parents=True, exist_ok=False)
+            destination.mkdir(parents=True, exist_ok=True)
             for info, relative in members:
                 target = destination.joinpath(*relative.parts)
                 if info.is_dir():
@@ -268,6 +269,57 @@ def parse_with_mineru(
             profile_version=profile_version, parse_method=parse_method)
 
 
+def _replace_directory_atomically(staging: Path, final_dir: Path) -> None:
+    """Swap ``staging`` into ``final_dir`` while keeping a rollback backup."""
+    backup: Path | None = None
+    if final_dir.exists():
+        backup = final_dir.with_name(f".{final_dir.name}.backup-{uuid4().hex[:8]}")
+        final_dir.rename(backup)
+    try:
+        staging.rename(final_dir)
+    except BaseException:
+        if backup is not None and backup.exists() and not final_dir.exists():
+            backup.rename(final_dir)
+        raise
+    if backup is not None and backup.exists():
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+def _request_image_aware(file_path: Path, settings: Settings, staging: Path, parse_method: str):
+    """Represent multi-picture JPEGs as separate pages for the local OCR service."""
+    if file_path.suffix.casefold() in {".jpeg", ".jpg", ".mpo"}:
+        import fitz
+        from PIL import Image, ImageOps, UnidentifiedImageError
+
+        try:
+            image = Image.open(file_path)
+        except UnidentifiedImageError:
+            return _request_parse(file_path, settings, parse_method=parse_method)
+        with image:
+            if image.format == "MPO" and image.n_frames > 1:
+                if image.n_frames > 32:
+                    raise MineruResponseError("multi-picture frame limit exceeded")
+                target = staging / "frames.pdf"
+                with fitz.open() as pdf:
+                    pixels = 0
+                    for index in range(image.n_frames):
+                        image.seek(index)
+                        pixels += image.width * image.height
+                        if pixels > 80_000_000:
+                            raise MineruResponseError("multi-picture pixel limit exceeded")
+                        frame = ImageOps.exif_transpose(image).convert("RGB")
+                        scale = min(1.0, 1440 / max(frame.size))
+                        page = pdf.new_page(width=frame.width * scale, height=frame.height * scale)
+                        pixmap = fitz.Pixmap(fitz.csRGB, frame.width, frame.height, frame.tobytes(), False)
+                        page.insert_image(page.rect, pixmap=pixmap)
+                    pdf.save(target, deflate=True)
+                try:
+                    return _request_parse(target, settings, parse_method="ocr")
+                finally:
+                    target.unlink(missing_ok=True)
+    return _request_parse(file_path, settings, parse_method=parse_method)
+
+
 def _parse_with_running_mineru(file_path, settings, output_dir=None, *,
                               profile_version="legacy", parse_method="auto") -> ParseResult:
     if not settings.mineru.enabled:
@@ -284,10 +336,9 @@ def _parse_with_running_mineru(file_path, settings, output_dir=None, *,
     target_root.mkdir(parents=True, exist_ok=True)
     final_dir = target_root / "mineru-api-v1"
     staging = Path(tempfile.mkdtemp(prefix=".mineru-staging-", dir=target_root))
-    shutil.rmtree(staging)
 
     try:
-        response = _request_parse(file_path, settings, parse_method=parse_method)
+        response = _request_image_aware(file_path, settings, staging, parse_method)
         if response.status_code >= 400:
             raise MineruResponseError(
                 f"MinerU HTTP {response.status_code}: {response.text[:300]}"
@@ -299,9 +350,7 @@ def _parse_with_running_mineru(file_path, settings, output_dir=None, *,
 
         staged_markdown = _extract_mineru_zip(response.content, staging)
         relative_markdown = staged_markdown.relative_to(staging)
-        if final_dir.exists():
-            shutil.rmtree(final_dir)
-        staging.rename(final_dir)
+        _replace_directory_atomically(staging, final_dir)
         markdown_path = final_dir / relative_markdown
         text = markdown_path.read_text(encoding="utf-8")
         quality = assess_quality(text, file_path)

@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
+import json
+
 import logging
-from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
-from zoneinfo import ZoneInfo
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -13,7 +12,6 @@ from sqlalchemy.orm import Session
 from oa_knowledge.config import Settings
 from oa_knowledge.db.models import OAItem, Task
 from oa_knowledge.enrich.extractor import ExtractedTask, extract_task_candidates
-from oa_knowledge.enrich.rules import classify_item
 
 logger = logging.getLogger(__name__)
 
@@ -48,11 +46,12 @@ class TaskExtractor:
                 manifest_path = archive_path / "manifest.json"
                 if manifest_path.is_file():
                     try:
-                        manifest = __import__("json").loads(manifest_path.read_text(encoding="utf-8"))
-                        body_text = manifest.get("body_text", "") or ""
-                        tasks.extend(extract_task_candidates(body_text, title=item.title))
-                    except Exception:
-                        pass
+                        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                        body_text = manifest.get("body_text") if isinstance(manifest, dict) else None
+                        if isinstance(body_text, str):
+                            tasks.extend(extract_task_candidates(body_text, title=item.title))
+                    except (OSError, ValueError):
+                        logger.debug("failed to parse manifest.json for task extraction", exc_info=True)
 
             # 3. Store in DB
             for task_data in tasks:

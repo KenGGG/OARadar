@@ -56,3 +56,11 @@ def test_verified_original_primary_header_can_correct_fragmented_external_names(
     assert not improves(previous,{**proposed,'library_header_evidence':[]})
     assert not improves(previous,{**proposed,'library_primary_file_ids':[]})
     assert not improves({**previous,'classification_source':'primary_external_document_code'},proposed)
+def test_attachment_signature_alone_does_not_move_existing_archive():
+    previous = dict(archive_category_id="UNKNOWN", needs_review=True, virtual_archive_path="pending")
+    proposed = dict(archive_category_id="EXTERNAL", needs_review=False, virtual_archive_path="external",
+                    classification_source="body_issuer_label", body_issuer_evidence=["dated_signature"],
+                    body_issuer_sources=["other_file"])
+    assert not improves(previous, proposed)
+    assert improves(previous, {**proposed, "body_issuer_sources": ["other_file", "primary_file"]})
+    assert improves({}, proposed)

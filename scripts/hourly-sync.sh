@@ -21,7 +21,7 @@ CONFIG="${OA_CONFIG:-config.yaml}"
 # browser profile and performs the real read-only scan, preventing Chromium
 # profile corruption when an online verification batch is active.
 hourly_status=0
-uv run oa schedule enqueue hourly \
+uv run oa schedule enqueue hourly --timer \
   --config "$CONFIG" \
   || hourly_status=$?
 

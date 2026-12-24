@@ -9,12 +9,12 @@ from time import monotonic
 from typing import Callable
 from uuid import uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from oa_knowledge.config import Settings
 from oa_knowledge.constants import LEASE_TTL
-from oa_knowledge.db.engine import create_db_engine
+from oa_knowledge.db.engine import managed_engine, create_db_engine
 from oa_knowledge.db.models import ArchivedFile, MarkdownExport, OAItem, OAManifestItem, OnlineAuditEvent, OnlineAuditItem, OnlineAuditRun, OperationEvent, OperationJob, PipelineTask
 from oa_knowledge.source_roles import AUDIT_ATTACHMENT_ROLES
 
@@ -323,9 +323,8 @@ def pause_audit(settings: Settings, run_id: int) -> dict:
     finally: engine.dispose()
 
 
-def resume_audit(settings: Settings, run_id: int) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
+def resume_audit(settings: Settings, run_id: int, *, engine=None) -> dict:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             run = session.get(OnlineAuditRun, run_id)
             if not run or run.status not in {"paused", "pause_requested", "failed"}: raise ValueError("audit cannot be resumed in its current state")
@@ -336,7 +335,6 @@ def resume_audit(settings: Settings, run_id: int) -> dict:
             if job: job.status = "queued"; job.finished_at = None; job.lease_owner = None; job.lease_expires_at = None
             _event(session, run.id, "audit_resumed", "在线审计已继续")
             session.commit(); return {"run_id": run.id, "status": run.status}
-    finally: engine.dispose()
 
 
 def restart_audit(settings: Settings) -> dict:
@@ -900,30 +898,80 @@ def execute_audit(
     finally: engine.dispose()
 
 
-def audit_view(settings: Settings, run_id: int | None = None, *, item_page: int = 1, item_page_size: int = 50, item_filter: str = "all", include_related: bool = True) -> dict:
-    engine = create_db_engine(settings.database_path)
-    try:
+def _audit_categories(run_id: int):
+    """Overlay current local evidence without altering the original audit."""
+    audit = OnlineAuditItem
+    manifest = OAManifestItem
+    affected = select(audit.oa_item_key).where(audit.run_id == run_id, audit.status == "missing_download")
+    verified = (
+        select(OAItem.oa_item_key, func.count().label("files"),
+               func.count(func.distinct(ArchivedFile.sha256)).label("unique_hashes"))
+        .join(ArchivedFile, ArchivedFile.oa_item_id == OAItem.id)
+        .where(OAItem.oa_item_key.in_(affected), ArchivedFile.download_status == "verified",
+               ArchivedFile.file_role.in_(ATTACHMENT_ROLES))
+        .group_by(OAItem.oa_item_key).subquery()
+    )
+    # Same counting policy as canonical_downloaded_count. Quantity alone
+    # cannot establish that names, identifiers or file contents match.
+    recognized = audit.recognized_attachments
+    aligned = (
+        (audit.status == "missing_download") & (manifest.processing_status == "downloaded")
+        & (recognized > 0) & (verified.c.files >= recognized) & (verified.c.unique_hashes <= recognized)
+    )
+    category = case(
+        (audit.depth_limit_reached | (audit.status == "depth_limit_reached")
+         | (manifest.processing_status == "depth_limit_reached"), "review"),
+        ((manifest.processing_status == "skipped") | (func.length(manifest.matched_exclusion_keyword) > 0)
+         | (audit.comparison_reason == "inventory_only:excluded_from_download"), "excluded"),
+        (aligned, "local_aligned"),
+        (audit.status.in_(("inventory_mismatch", "content_mismatch", "content_unverified")), "review"),
+        else_=audit.status,
+    )
+    return (
+        select(audit.id, category.label("category"), audit.status, verified.c.files.label("verified_files"))
+        .outerjoin(manifest, manifest.oa_item_key == audit.oa_item_key)
+        .outerjoin(verified, verified.c.oa_item_key == audit.oa_item_key)
+        .where(audit.run_id == run_id).subquery()
+    )
+
+
+def audit_view(settings: Settings, run_id: int | None = None, *, item_page: int = 1, item_page_size: int = 50, item_filter: str = "all", include_related: bool = True, engine=None) -> dict:
+    with managed_engine(settings, engine) as engine:
         with Session(engine) as session:
             run = session.get(OnlineAuditRun, run_id) if run_id else session.scalar(select(OnlineAuditRun).order_by(OnlineAuditRun.id.desc()).limit(1))
-            if not run:
-                from oa_knowledge.markdown_queue import queue_view
+            related_queue = archive_dates = None
+            if include_related:
+                from oa_knowledge.web.local_conversion import read_pipeline_conversion
                 from oa_knowledge.web.status import archive_date_status
-                return {"run": None, "items": [], "events": [], "errors": [], "comparison_reasons": {}, "markdown_queue": queue_view(settings) if include_related else None, "archive_dates": archive_date_status(settings) if include_related else None, "item_pagination": {"page": item_page, "page_size": item_page_size, "total": 0, "pages": 0}}
-            predicates = [OnlineAuditItem.run_id == run.id]
-            if item_filter == "review":
-                predicates.extend([
-                    OnlineAuditItem.status.in_(("inventory_mismatch", "content_mismatch", "content_unverified", "depth_limit_reached")),
-                    func.coalesce(OnlineAuditItem.comparison_reason, "") != "inventory_only:excluded_from_download",
-                ])
-            elif item_filter in {"access_failed", "missing_download", "historical_retained"}:
-                predicates.append(OnlineAuditItem.status == item_filter)
-            elif item_filter != "all":
+
+                related_queue = read_pipeline_conversion(settings, session) or {
+                    "source": "pipeline", "queued": 0, "running": 0, "failed": 0, "scope_done_items": 0,
+                }
+                archive_dates = archive_date_status(settings, session=session)
+            if not run:
+                return {"run": None, "items": [], "events": [], "errors": [], "comparison_reasons": {}, "markdown_queue": related_queue, "archive_dates": archive_dates, "item_pagination": {"page": item_page, "page_size": item_page_size, "total": 0, "pages": 0}}
+            if item_filter not in {"all", "review", "access_failed", "missing_download", "local_aligned", "historical_retained"}:
                 raise ValueError("Unknown audit item filter")
-            item_total = session.scalar(select(func.count()).select_from(OnlineAuditItem).where(*predicates)) or 0
+            snapshot = _audit_categories(run.id)
+            status_counts, current_counts = {}, {}
+            for status, category, count in session.execute(
+                select(snapshot.c.status, snapshot.c.category, func.count())
+                .group_by(snapshot.c.status, snapshot.c.category)
+            ):
+                status_counts[status] = status_counts.get(status, 0) + count
+                current_counts[category] = current_counts.get(category, 0) + count
+            item_total = sum(status_counts.values()) if item_filter == "all" else current_counts.get(item_filter, 0)
             page_count = (item_total + item_page_size - 1) // item_page_size
-            items = session.scalars(select(OnlineAuditItem).where(*predicates).order_by(OnlineAuditItem.id).offset((item_page - 1) * item_page_size).limit(item_page_size)).all()
-            archive_ids = dict(session.execute(select(OAItem.oa_item_key, OAItem.id).where(OAItem.oa_item_key.in_([row.oa_item_key for row in items]))).all())
-            status_counts = dict(session.execute(select(OnlineAuditItem.status, func.count()).where(OnlineAuditItem.run_id == run.id).group_by(OnlineAuditItem.status)).all())
+            page_query = (
+                select(OnlineAuditItem, OAItem.id, snapshot.c.category, snapshot.c.verified_files)
+                .join(snapshot, snapshot.c.id == OnlineAuditItem.id)
+                .outerjoin(OAItem, OAItem.oa_item_key == OnlineAuditItem.oa_item_key)
+            )
+            if item_filter != "all":
+                page_query = page_query.where(snapshot.c.category == item_filter)
+            items = session.execute(
+                page_query.order_by(OnlineAuditItem.id).offset((item_page - 1) * item_page_size).limit(item_page_size)
+            ).all()
             excluded_count = session.scalar(select(func.count()).select_from(OnlineAuditItem).where(OnlineAuditItem.run_id == run.id, OnlineAuditItem.comparison_reason == "inventory_only:excluded_from_download")) or 0
             events = session.scalars(select(OnlineAuditEvent).where(OnlineAuditEvent.run_id == run.id).order_by(OnlineAuditEvent.sequence.desc()).limit(200)).all()
             error_rows = session.execute(select(OnlineAuditItem.error_code, func.count()).where(OnlineAuditItem.run_id == run.id, OnlineAuditItem.error_code.is_not(None)).group_by(OnlineAuditItem.error_code)).all()
@@ -932,21 +980,18 @@ def audit_view(settings: Settings, run_id: int | None = None, *, item_page: int 
                 .where(OnlineAuditItem.run_id == run.id, OnlineAuditItem.comparison_reason.is_not(None))
                 .group_by(OnlineAuditItem.comparison_reason)
             ).all()
-            missing_download_items = session.scalar(select(func.count()).select_from(OnlineAuditItem).where(OnlineAuditItem.run_id == run.id, OnlineAuditItem.status == "missing_download")) or 0
-            local_extra_items = session.scalar(select(func.count()).select_from(OnlineAuditItem).where(OnlineAuditItem.run_id == run.id, OnlineAuditItem.status == "historical_retained")) or 0
+            missing_download_items = status_counts.get("missing_download", 0)
+            local_extra_items = status_counts.get("historical_retained", 0)
             markdown_pending_items = session.scalar(select(func.count()).select_from(OnlineAuditItem).where(OnlineAuditItem.run_id == run.id, OnlineAuditItem.downloaded_attachments > OnlineAuditItem.markdown_attachments, OnlineAuditItem.status != "pending")) or 0
-            from oa_knowledge.markdown_queue import queue_view
-            from oa_knowledge.web.status import archive_date_status
             operation = session.get(OperationJob, run.job_id) if run.job_id else None
             inventory_mode = bool(operation and json.loads(operation.parameters_json or '{}').get('inventory_only'))
             return {"run": {**{key: getattr(run, key) for key in ("id", "status", "total_items", "completed_items", "matched_items", "mismatch_items", "access_failed_items", "current_oa_item_key")},
                     "verification_mode": "inventory" if inventory_mode else "content",
                     "missing_download_items": missing_download_items, "local_extra_items": local_extra_items, "markdown_pending_items": markdown_pending_items,
                     "started_at": run.started_at.isoformat() if run.started_at else None, "finished_at": run.finished_at.isoformat() if run.finished_at else None},
-                "status_counts": status_counts, "excluded_items": excluded_count,
-                "items": [{"archive_item_id": archive_ids.get(row.oa_item_key), **{key: getattr(row, key) for key in ("id", "oa_item_key", "title", "status", "recognized_attachments", "database_attachments", "downloaded_attachments", "markdown_attachments", "online_inventory_sha256", "local_inventory_sha256", "online_content_sha256", "local_content_sha256", "comparison_reason", "depth_limit_reached", "error_code", "error_detail", "elapsed_seconds")}} for row in items],
+                "status_counts": status_counts, "current_counts": current_counts, "excluded_items": excluded_count,
+                "items": [{"archive_item_id": archive_id, "current_category": category, "current_verified_files": verified_files, **{key: getattr(row, key) for key in ("id", "oa_item_key", "title", "status", "recognized_attachments", "database_attachments", "downloaded_attachments", "markdown_attachments", "online_inventory_sha256", "local_inventory_sha256", "online_content_sha256", "local_content_sha256", "comparison_reason", "depth_limit_reached", "error_code", "error_detail", "elapsed_seconds")}} for row, archive_id, category, verified_files in items],
                 "events": [{"sequence": row.sequence, "event_type": row.event_type, "level": row.level, "message": row.message, "details": json.loads(row.details_json), "created_at": row.created_at.isoformat() if row.created_at else None} for row in events],
                 "errors": [{"error_code": code, "count": count} for code, count in error_rows],
                 "comparison_reasons": {reason: count for reason, count in reason_rows},
-                "markdown_queue": queue_view(settings) if include_related else None, "archive_dates": archive_date_status(settings) if include_related else None, "item_pagination": {"page": item_page, "page_size": item_page_size, "total": item_total, "pages": page_count}}
-    finally: engine.dispose()
+                "markdown_queue": related_queue, "archive_dates": archive_dates, "item_pagination": {"page": item_page, "page_size": item_page_size, "total": item_total, "pages": page_count}}

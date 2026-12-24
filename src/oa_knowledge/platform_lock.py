@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import errno
 import os
+import time
 
 
-def lock_exclusive(descriptor: int) -> None:
+def lock_exclusive(descriptor: int, *, blocking: bool = False) -> None:
     if os.name == "nt":
         import msvcrt
 
@@ -14,13 +15,17 @@ def lock_exclusive(descriptor: int) -> None:
         if os.fstat(descriptor).st_size == 0:
             os.write(descriptor, b"\0")
         os.lseek(descriptor, 0, os.SEEK_SET)
-        try:
-            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
-        except OSError as exc:
-            if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-                raise BlockingIOError(errno.EAGAIN, "worker lock is held") from exc
-            raise
+        while True:
+            try:
+                msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                return
+            except OSError as exc:
+                if exc.errno not in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise
+                if not blocking:
+                    raise BlockingIOError(errno.EAGAIN, "worker lock is held") from exc
+                time.sleep(0.1)
     else:
         import fcntl
 
-        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(descriptor, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))

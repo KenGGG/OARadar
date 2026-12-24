@@ -109,9 +109,58 @@ def test_checkpoint_stall_is_distinct_from_worker_liveness(tmp_path,monkeypatch)
         assert result['stall_suspected'] and result['member_checkpoints']==1
         assert not result['stale']
         with Session(engine) as db:
+            db.get(PipelineTask, 3).stage = "classify"
+            db.commit()
+        advancing = read_pipeline_conversion(settings)
+        assert advancing["status"] == "running" and not advancing["stall_suspected"]
+        with Session(engine) as db:
+            db.get(PipelineTask, 3).stage = "parse"
             db.get(PipelineTask,3).payload_json='{}'
             db.commit()
         os.utime(path,None)
         current=read_pipeline_conversion(settings)
         assert not current['stall_suspected'] and current['member_checkpoints']==1
     finally:engine.dispose()
+
+
+def test_idle_queue_is_not_blocked_by_terminal_failures(tmp_path, monkeypatch):
+    from sqlalchemy.orm import Session
+    from oa_knowledge.db.models import ItemDeliveryProjection, PipelineTask
+    from oa_knowledge.web.local_conversion import read_pipeline_conversion
+
+    settings, engine = pipeline_seed(tmp_path, monkeypatch)
+    try:
+        with Session(engine) as db:
+            db.get(PipelineTask, 2).status = "failed"
+            db.get(PipelineTask, 3).status = "failed"
+            db.add(ItemDeliveryProjection(oa_item_key="synthetic-a", status="complete", facts_json="{}"))
+            db.commit()
+        result = read_pipeline_conversion(settings)
+        assert result["status"] == "finished" and result["worker_state"] == "running"
+        assert result["historical_failed"] == 3 and result["failed"] == 2
+        assert result["failed_complete"] == result["failed_unverified"] == 1
+        assert result["failed_incomplete"] == 0
+        with Session(engine) as db:
+            db.get(ItemDeliveryProjection, "synthetic-a").status = "excluded"
+            db.add(ItemDeliveryProjection(oa_item_key="synthetic-b", status="partial", facts_json="{}"))
+            db.commit()
+        result = read_pipeline_conversion(settings)
+        assert result["failed_complete"] == result["failed_unverified"] == 0
+        assert result["failed_incomplete"] == result["failed_excluded"] == 1
+    finally:
+        engine.dispose()
+
+
+def test_worker_maintenance_is_not_a_stalled_queue(tmp_path, monkeypatch):
+    from oa_knowledge.web.local_conversion import read_pipeline_conversion
+
+    settings, engine = pipeline_seed(tmp_path, monkeypatch)
+    try:
+        path = settings.runtime_root / "local-delivery-worker.json"
+        for status in ("maintenance", "migration_required"):
+            path.write_text(json.dumps({**json.loads(path.read_text()), "status": status}))
+            result = read_pipeline_conversion(settings)
+            assert result["worker_state"] == "running" and result["status"] == status
+            assert result["queued"] == 1
+    finally:
+        engine.dispose()

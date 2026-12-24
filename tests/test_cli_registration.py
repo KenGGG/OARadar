@@ -6,7 +6,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
 import yaml
 
 
@@ -16,11 +15,11 @@ def _config(tmp_path: Path) -> Path:
     return path
 
 
-def _run(args: list[str], config: Path) -> subprocess.CompletedProcess:
-    command = [sys.executable, "-m", "oa_knowledge.cli", *args]
+def _run(args: list[str], config: Path | None) -> subprocess.CompletedProcess[str]:
+    command = [sys.executable, "-X", "utf8", "-m", "oa_knowledge.cli", *args]
     if config is not None:
         command.extend(("--config", str(config)))
-    return subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
+    return subprocess.run(command, capture_output=True, encoding="utf-8", timeout=120, check=False)
 
 
 def test_schedule_help_returns_zero() -> None:
@@ -37,7 +36,7 @@ def test_default_help_hides_retired_write_command_groups() -> None:
     result = _run(["--help"], None)
     assert result.returncode == 0
     for name in ("backfill", "curate", "data", "knowledge", "wiki"):
-        assert not re.search(rf"│ {re.escape(name)}\\s+", result.stdout)
+        assert not re.search(rf"│ {re.escape(name)}\s+", result.stdout)
 
 
 def test_knowledge_help_returns_zero() -> None:
@@ -65,8 +64,18 @@ def test_knowledge_subcommands_are_registered() -> None:
     assert "audit-handoff" in result.stdout
 
 
+def test_schedule_status_before_initialization(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    result = _run(["schedule", "status"], config)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == []
+    assert not (tmp_path / "data").exists()
+
+
 def test_schedule_status_runs_on_real_database(tmp_path: Path) -> None:
     config = _config(tmp_path)
+    initialized = _run(["init"], config)
+    assert initialized.returncode == 0, initialized.stderr
     result = _run(["schedule", "status"], config)
     assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)

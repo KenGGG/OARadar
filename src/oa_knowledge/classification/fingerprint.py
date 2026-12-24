@@ -196,7 +196,7 @@ def _optional_timestamp(value: datetime | str | None, *, field: str) -> str | No
 def _relative_path(value: str | Path | None, *, field: str) -> str | None:
     if value is None:
         return None
-    raw = unicodedata.normalize("NFC", str(value))
+    raw = unicodedata.normalize("NFC", value.as_posix() if isinstance(value, Path) else value)
     if (
         not raw
         or "\x00" in raw

@@ -8,8 +8,6 @@ import logging
 import os
 import time
 import base64
-from datetime import date, datetime, timezone
-from pathlib import Path
 
 import httpx
 
@@ -123,7 +121,7 @@ class FeishuNotifier:
         if attention_items:
             sections.append({
                 "tag": "markdown",
-                "content": feishu_escape(f"四、需要人工关注\n" + "\n".join(attention_items)),
+                "content": feishu_escape("四、需要人工关注\n" + "\n".join(attention_items)),
             })
 
         # Section 5: System status
