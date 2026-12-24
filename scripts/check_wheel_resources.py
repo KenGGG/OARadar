@@ -19,7 +19,8 @@ def main(directory: Path) -> None:
     config = Config()
     config.set_main_option("script_location", str(source).replace("%", "%%"))
     with tempfile.TemporaryDirectory() as temp:
-        root = Path(temp)
+        # Settings resolves database paths, including Windows short names and junctions.
+        root = Path(temp).resolve(strict=True)
         installed = root / "合成安装 100%"
         with zipfile.ZipFile(wheel) as archive:
             archive.extractall(installed)
