@@ -10,6 +10,32 @@ from oa_knowledge.config import Settings
 from oa_knowledge.runtime_paths import resolve_original_path
 
 
+@pytest.mark.parametrize("library", ["Lib", "lib/python3.12"])
+def test_local_wheel_uses_the_project_tools_not_the_process_cwd(tmp_path, monkeypatch, library):
+    import sys
+    from oa_knowledge import runtime_paths
+    from oa_knowledge.parsers import libreoffice_parser
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    (root / "pyproject.toml").write_text("[project]", encoding="utf-8")
+    prefix = root / ".venv"
+    installed = prefix / library / "site-packages/oa_knowledge/runtime_paths.py"
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(runtime_paths, "__file__", str(installed))
+    monkeypatch.chdir(tmp_path)
+    assert runtime_paths.installation_root() == root
+    tool = root / "runtime/tools/libreoffice/program" / "soffice.com"
+    tool.parent.mkdir(parents=True)
+    tool.touch()
+    monkeypatch.setattr(libreoffice_parser.shutil, "which", lambda name: None)
+    assert libreoffice_parser.office_executable() == str(tool)
+    source = tmp_path / "different-checkout/src/oa_knowledge/runtime_paths.py"
+    monkeypatch.setattr(runtime_paths, "__file__", str(source))
+    assert runtime_paths.installation_root() == tmp_path / "different-checkout"
+    assert libreoffice_parser.office_executable() is None
+
+
 def test_settings_places_runtime_state_outside_data_root(tmp_path: Path) -> None:
     data_root = tmp_path / "data"
     state_root = tmp_path / "state"

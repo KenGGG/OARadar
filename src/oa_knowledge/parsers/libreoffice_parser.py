@@ -14,6 +14,7 @@ from pathlib import Path
 from dataclasses import replace
 
 from oa_knowledge.parsers.router import ParseResult
+from oa_knowledge.runtime_paths import installation_root
 
 
 import os
@@ -23,10 +24,26 @@ import signal
 def office_executable():
     executable=shutil.which('libreoffice') or shutil.which('soffice')
     if executable:return executable
-    portable=Path(__file__).resolve().parents[3]/'runtime'/'tools'/'libreoffice'
+    portable = installation_root() / "runtime" / "tools" / "libreoffice"
     for candidate in (portable/'program'/'soffice.com',portable/'LibreOffice'/'program'/'soffice.com',portable/'program'/'soffice.exe',portable/'LibreOffice'/'program'/'soffice.exe'):
         if candidate.is_file():return str(candidate)
     return None
+
+
+def office_workspace(parent: Path | None = None, *, prefix: str = "oa-lo-") -> tempfile.TemporaryDirectory:
+    """Stage the input, output and isolated user profile on a path Office understands."""
+    if os.name == "nt":
+        # The library cache uses extended Windows paths even for short names.
+        # Path.as_uri() turns the device prefix into a bogus file://%3F/ host.
+        # Keep that namespace on the Python side of the conversion boundary.
+        for base in (installation_root() / "runtime" / "cache", Path(tempfile.gettempdir())):
+            base = base.resolve()
+            if re.fullmatch(r"[A-Za-z]:", base.drive) and len(str(base)) <= 120 and base.is_dir():
+                parent = base
+                break
+        else:
+            raise RuntimeError("libreoffice_local_workspace_unavailable")
+    return tempfile.TemporaryDirectory(prefix=prefix, dir=parent, ignore_cleanup_errors=True)
 
 
 def _run_office_process(command: list[str], *, timeout: int | float) -> subprocess.CompletedProcess[str]:
@@ -173,7 +190,7 @@ def word_to_pdf(file_path: Path, output_dir: Path) -> Path:
         raise RuntimeError('libreoffice_unavailable')
     output_dir = output_dir.resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix='word-input-', dir=output_dir,ignore_cleanup_errors=True) as name:
+    with office_workspace(output_dir, prefix="word-input-") as name:
         temporary = Path(name)
         source = temporary / f'document.{kind}'
         shutil.copyfile(file_path, source)
@@ -229,7 +246,7 @@ def libreoffice_engine_version() -> str:
             return cached
     try:
         args=[executable,'--version']
-        portable=Path(__file__).resolve().parents[3]/'runtime'/'tools'/'libreoffice'
+        portable = installation_root() / "runtime" / "tools" / "libreoffice"
         if Path(executable).resolve().is_relative_to(portable.resolve()):
             profile=portable/'version-profile'
             args.insert(1,f'-env:UserInstallation={profile.as_uri()}')
@@ -276,7 +293,7 @@ def parse_with_libreoffice(
         from oa_knowledge.parsers.mineru_parser import parse_with_mineru
         output_dir = Path(output_dir).resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix='presentation-', dir=output_dir) as temp:
+        with office_workspace(output_dir, prefix="presentation-") as temp:
             temporary = Path(temp)
             kind = detect_format(file_path).actual_file_type
             source = temporary / f'document.{kind}'
@@ -293,7 +310,7 @@ def parse_with_libreoffice(
         return replace(result,engine='libreoffice',engine_version=libreoffice_engine_version())
     from oa_knowledge.parsers.markitdown_parser import parse_with_markitdown
 
-    with tempfile.TemporaryDirectory(prefix="oaradar-xls-",ignore_cleanup_errors=True) as temp_name:
+    with office_workspace(prefix="oaradar-xls-") as temp_name:
         temporary = Path(temp_name)
         source=temporary/'document.xls';shutil.copyfile(file_path,source)
         command = [
